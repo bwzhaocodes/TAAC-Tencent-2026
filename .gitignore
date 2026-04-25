@@ -1,0 +1,17 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+
+checkpoints/
+ckpt/
+outputs/
+logs/
+runs/
+*.pt
+*.pth
+*.ckpt
+
+*.parquet
+*.csv
+*.jsonl
+*.pkl
