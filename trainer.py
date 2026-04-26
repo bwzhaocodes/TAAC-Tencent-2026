@@ -31,7 +31,7 @@ class PCVRHyFormerRankingTrainer:
     - seq_a, seq_b, seq_c, seq_d (each with *_len companion)
     - label (binary)
 
-    Loss: BCEWithLogitsLoss or Focal Loss.
+    Loss: BCEWithLogitsLoss, weighted BCEWithLogitsLoss, or Focal Loss.
     Metrics: BinaryAUROC + binary logloss.
     """
 
@@ -45,7 +45,8 @@ class PCVRHyFormerRankingTrainer:
         device: str,
         save_dir: str,
         early_stopping: EarlyStopping,
-        loss_type: str = 'bce',
+        loss_type: str = 'weighted_bce',
+        pos_weight: float = 3.0,
         focal_alpha: float = 0.1,
         focal_gamma: float = 2.0,
         sparse_lr: float = 0.05,
@@ -98,6 +99,7 @@ class PCVRHyFormerRankingTrainer:
         self.save_dir: str = save_dir
         self.early_stopping: EarlyStopping = early_stopping
         self.loss_type: str = loss_type
+        self.pos_weight: float = pos_weight
         self.focal_alpha: float = focal_alpha
         self.focal_gamma: float = focal_gamma
         self.reinit_sparse_after_epoch: int = reinit_sparse_after_epoch
@@ -109,6 +111,7 @@ class PCVRHyFormerRankingTrainer:
         self.train_config: Optional[Dict[str, Any]] = train_config
 
         logging.info(f"PCVRHyFormerRankingTrainer loss_type={loss_type}, "
+                     f"pos_weight={pos_weight}, "
                      f"focal_alpha={focal_alpha}, focal_gamma={focal_gamma}, "
                      f"reinit_sparse_after_epoch={reinit_sparse_after_epoch}")
 
@@ -414,6 +417,10 @@ class PCVRHyFormerRankingTrainer:
 
         if self.loss_type == 'focal':
             loss = sigmoid_focal_loss(logits, label, alpha=self.focal_alpha, gamma=self.focal_gamma)
+        elif self.loss_type == 'weighted_bce':
+            pos_weight = torch.tensor(self.pos_weight, device=label.device)
+            loss = F.binary_cross_entropy_with_logits(
+                logits, label, pos_weight=pos_weight)
         else:
             loss = F.binary_cross_entropy_with_logits(logits, label)
         loss.backward()

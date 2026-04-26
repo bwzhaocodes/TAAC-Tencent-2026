@@ -135,8 +135,14 @@ def parse_args() -> argparse.Namespace:
                         help='RoPE base frequency (default 10000)')
 
     # Loss function.
-    parser.add_argument('--loss_type', type=str, default='bce', choices=['bce', 'focal'],
-                        help='Loss type: bce = BCEWithLogits, focal = Focal Loss')
+    parser.add_argument('--loss_type', type=str, default='weighted_bce',
+                        choices=['bce', 'weighted_bce', 'focal'],
+                        help='Loss type: bce = BCEWithLogits, '
+                             'weighted_bce = BCEWithLogits(pos_weight), '
+                             'focal = Focal Loss')
+    parser.add_argument('--pos_weight', type=float, default=3.0,
+                        help='Positive-class weight for weighted_bce '
+                             '(effective only when --loss_type=weighted_bce)')
     parser.add_argument('--focal_alpha', type=float, default=0.1,
                         help='Focal Loss positive-class weight alpha '
                              '(effective only when --loss_type=focal)')
@@ -338,6 +344,7 @@ def main() -> None:
         save_dir=args.ckpt_dir,
         early_stopping=early_stopping,
         loss_type=args.loss_type,
+        pos_weight=args.pos_weight,
         focal_alpha=args.focal_alpha,
         focal_gamma=args.focal_gamma,
         sparse_lr=args.sparse_lr,
