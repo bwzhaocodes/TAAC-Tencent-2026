@@ -26,7 +26,12 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-from dataset import FeatureSchema, PCVRParquetDataset, NUM_TIME_BUCKETS
+from dataset import (
+    FeatureSchema,
+    NUM_CURRENT_TIME_BUCKETS,
+    NUM_TIME_BUCKETS,
+    PCVRParquetDataset,
+)
 from model import PCVRHyFormer, ModelInput
 
 
@@ -60,6 +65,7 @@ _FALLBACK_MODEL_CFG = {
     'seq_causal': False,
     'action_num': 1,
     'num_time_buckets': NUM_TIME_BUCKETS,
+    'num_current_time_buckets': 0,
     'rank_mixer_mode': 'full',
     'use_rope': False,
     'rope_base': 10000.0,
@@ -148,6 +154,20 @@ def resolve_model_cfg(train_config: Dict[str, Any]) -> Dict[str, Any]:
                 logging.warning(
                     f"train_config missing both 'num_time_buckets' and 'use_time_buckets', "
                     f"using fallback = {cfg[key]}")
+            continue
+        if key == 'num_current_time_buckets':
+            if 'num_current_time_buckets' in train_config:
+                cfg[key] = train_config['num_current_time_buckets']
+            elif 'use_current_time_token' in train_config:
+                cfg[key] = (
+                    NUM_CURRENT_TIME_BUCKETS
+                    if train_config['use_current_time_token'] else 0
+                )
+            else:
+                cfg[key] = _FALLBACK_MODEL_CFG[key]
+                logging.warning(
+                    f"train_config missing both 'num_current_time_buckets' "
+                    f"and 'use_current_time_token', using fallback = {cfg[key]}")
             continue
 
         if key in train_config:
@@ -300,6 +320,14 @@ def _batch_to_model_input(
         seq_data=seq_data,
         seq_lens=seq_lens,
         seq_time_buckets=seq_time_buckets,
+        current_time_bucket=device_batch.get(
+            'current_time_bucket',
+            torch.zeros(
+                device_batch['user_int_feats'].shape[0],
+                dtype=torch.long,
+                device=device,
+            ),
+        ),
     )
 
 

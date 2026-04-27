@@ -131,6 +131,9 @@ BUCKET_BOUNDARIES = np.array([
 # ``--use_time_buckets`` and derive the concrete bucket count from here.
 NUM_TIME_BUCKETS = len(BUCKET_BOUNDARIES) + 1
 
+# Current exposure context bucket: hour-of-week in UTC+8, plus 0 as padding.
+NUM_CURRENT_TIME_BUCKETS = 7 * 24 + 1
+
 
 class PCVRParquetDataset(IterableDataset):
     """PCVR dataset that reads raw multi-column Parquet directly.
@@ -508,6 +511,9 @@ class PCVRParquetDataset(IterableDataset):
 
         # ---- meta ----
         timestamps = batch.column(self._col_idx['timestamp']).to_numpy().astype(np.int64)
+        current_time_bucket = (
+            ((timestamps + 8 * 3600) % (7 * 24 * 3600)) // 3600 + 1
+        ).astype(np.int64)
         if self.is_training:
             labels = (batch.column(self._col_idx['label_type']).fill_null(0)
                       .to_numpy(zero_copy_only=False).astype(np.int64) == 2).astype(np.int64)
@@ -577,6 +583,7 @@ class PCVRParquetDataset(IterableDataset):
             'item_dense_feats': torch.zeros(B, 0, dtype=torch.float32),
             'label': torch.from_numpy(labels),
             'timestamp': torch.from_numpy(timestamps),
+            'current_time_bucket': torch.from_numpy(current_time_bucket),
             'user_id': user_ids,
             '_seq_domains': self.seq_domains,
         }
