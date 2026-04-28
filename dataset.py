@@ -134,6 +134,9 @@ NUM_TIME_BUCKETS = len(BUCKET_BOUNDARIES) + 1
 # Current exposure context bucket: hour-of-week in UTC+8, plus 0 as padding.
 NUM_CURRENT_TIME_BUCKETS = 7 * 24 + 1
 
+# Current exposure coarse context bucket: day-of-week in UTC+8, plus 0 padding.
+NUM_CURRENT_DAY_BUCKETS = 7 + 1
+
 
 class PCVRParquetDataset(IterableDataset):
     """PCVR dataset that reads raw multi-column Parquet directly.
@@ -514,6 +517,9 @@ class PCVRParquetDataset(IterableDataset):
         current_time_bucket = (
             ((timestamps + 8 * 3600) % (7 * 24 * 3600)) // 3600 + 1
         ).astype(np.int64)
+        current_day_bucket = (
+            ((timestamps + 8 * 3600) % (7 * 24 * 3600)) // (24 * 3600) + 1
+        ).astype(np.int64)
         if self.is_training:
             labels = (batch.column(self._col_idx['label_type']).fill_null(0)
                       .to_numpy(zero_copy_only=False).astype(np.int64) == 2).astype(np.int64)
@@ -584,6 +590,7 @@ class PCVRParquetDataset(IterableDataset):
             'label': torch.from_numpy(labels),
             'timestamp': torch.from_numpy(timestamps),
             'current_time_bucket': torch.from_numpy(current_time_bucket),
+            'current_day_bucket': torch.from_numpy(current_day_bucket),
             'user_id': user_ids,
             '_seq_domains': self.seq_domains,
         }

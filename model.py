@@ -17,6 +17,7 @@ class ModelInput(NamedTuple):
     seq_lens: dict        # {domain: tensor [B]}
     seq_time_buckets: dict  # {domain: tensor [B, L]}
     current_time_bucket: torch.Tensor  # [B]
+    current_day_bucket: torch.Tensor  # [B]
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1222,6 +1223,7 @@ class PCVRHyFormer(nn.Module):
         action_num: int = 1,
         num_time_buckets: int = 65,
         num_current_time_buckets: int = 0,
+        num_current_day_buckets: int = 0,
         rank_mixer_mode: str = 'full',
         use_rope: bool = False,
         rope_base: float = 10000.0,
@@ -1242,6 +1244,7 @@ class PCVRHyFormer(nn.Module):
         self.num_sequences = len(self.seq_domains)
         self.num_time_buckets = num_time_buckets
         self.num_current_time_buckets = num_current_time_buckets
+        self.num_current_day_buckets = num_current_day_buckets
         self.rank_mixer_mode = rank_mixer_mode
         self.use_rope = use_rope
         self.emb_skip_threshold = emb_skip_threshold
@@ -1382,6 +1385,9 @@ class PCVRHyFormer(nn.Module):
         if num_current_time_buckets > 0:
             self.current_time_embedding = nn.Embedding(
                 num_current_time_buckets, d_model, padding_idx=0)
+        if num_current_day_buckets > 0:
+            self.current_day_embedding = nn.Embedding(
+                num_current_day_buckets, d_model, padding_idx=0)
 
         # ================== HyFormer Components ==================
         # MultiSeqQueryGenerator
@@ -1475,6 +1481,9 @@ class PCVRHyFormer(nn.Module):
         if self.num_current_time_buckets > 0:
             nn.init.xavier_normal_(self.current_time_embedding.weight.data)
             self.current_time_embedding.weight.data[0, :] = 0
+        if self.num_current_day_buckets > 0:
+            nn.init.xavier_normal_(self.current_day_embedding.weight.data)
+            self.current_day_embedding.weight.data[0, :] = 0
 
     def reinit_high_cardinality_params(
         self, cardinality_threshold: int = 10000
@@ -1534,6 +1543,8 @@ class PCVRHyFormer(nn.Module):
             skip_count += 1
         if self.num_current_time_buckets > 0:
             skip_count += 1
+        if self.num_current_day_buckets > 0:
+            skip_count += 1
 
         logging.info(f"Re-initialized {reinit_count} high-cardinality Embeddings "
                      f"(vocab>{cardinality_threshold}), kept {skip_count}")
@@ -1589,14 +1600,23 @@ class PCVRHyFormer(nn.Module):
         tokens: torch.Tensor,
         mask: torch.Tensor,
         current_time_bucket: torch.Tensor,
+        current_day_bucket: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Append the current exposure time context token to one sequence."""
         if self.num_current_time_buckets <= 0:
+            time_token = None
+        else:
+            time_token = self.current_time_embedding(current_time_bucket).unsqueeze(1)
+        if self.num_current_day_buckets <= 0:
+            day_token = None
+        else:
+            day_token = self.current_day_embedding(current_day_bucket).unsqueeze(1)
+        extra_tokens = [tok for tok in (time_token, day_token) if tok is not None]
+        if not extra_tokens:
             return tokens, mask
-        time_token = self.current_time_embedding(current_time_bucket).unsqueeze(1)
-        tokens = torch.cat([tokens, time_token], dim=1)
+        tokens = torch.cat([tokens] + extra_tokens, dim=1)
         valid_token_mask = torch.zeros(
-            mask.shape[0], 1, dtype=torch.bool, device=mask.device)
+            mask.shape[0], len(extra_tokens), dtype=torch.bool, device=mask.device)
         mask = torch.cat([mask, valid_token_mask], dim=1)
         return tokens, mask
 
@@ -1686,7 +1706,7 @@ class PCVRHyFormer(nn.Module):
                 inputs.seq_time_buckets[domain])
             mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
             tokens, mask = self._append_current_time_token(
-                tokens, mask, inputs.current_time_bucket)
+                tokens, mask, inputs.current_time_bucket, inputs.current_day_bucket)
             seq_tokens_list.append(tokens)
             seq_masks_list.append(mask)
 
@@ -1730,7 +1750,7 @@ class PCVRHyFormer(nn.Module):
                 inputs.seq_time_buckets[domain])
             mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
             tokens, mask = self._append_current_time_token(
-                tokens, mask, inputs.current_time_bucket)
+                tokens, mask, inputs.current_time_bucket, inputs.current_day_bucket)
             seq_tokens_list.append(tokens)
             seq_masks_list.append(mask)
 

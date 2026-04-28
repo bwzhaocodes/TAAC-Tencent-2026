@@ -408,6 +408,14 @@ class PCVRHyFormerRankingTrainer:
                     device=self.device,
                 ),
             ),
+            current_day_bucket=device_batch.get(
+                'current_day_bucket',
+                torch.zeros(
+                    device_batch['label'].shape[0],
+                    dtype=torch.long,
+                    device=self.device,
+                ),
+            ),
         )
 
     def _train_step(self, batch: Dict[str, Any]) -> float:
