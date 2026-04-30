@@ -175,6 +175,7 @@ class PCVRHyFormerRankingTrainer:
         global_step: int,
         is_best: bool = False,
         skip_model_file: bool = False,
+        epoch: Optional[int] = None,
     ) -> str:
         """Save ``model.pt`` plus sidecar files under a ``global_step`` sub-dir.
 
@@ -184,11 +185,14 @@ class PCVRHyFormerRankingTrainer:
             skip_model_file: if True, skip writing ``model.pt`` (because the
                 caller, e.g. EarlyStopping, has already persisted it to the
                 same path). Sidecar files are still (re)written.
+            epoch: optional epoch index appended to regular epoch snapshots.
 
         Returns:
             The absolute path of the checkpoint directory.
         """
         dir_name = self._build_step_dir_name(global_step, is_best=is_best)
+        if epoch is not None and not is_best:
+            dir_name += f".epoch={epoch}"
         ckpt_dir = os.path.join(self.save_dir, dir_name)
         os.makedirs(ckpt_dir, exist_ok=True)
         if not skip_model_file:
@@ -345,6 +349,8 @@ class PCVRHyFormerRankingTrainer:
                 self.writer.add_scalar('LogLoss/valid', val_logloss, total_step)
 
             self._handle_validation_result(total_step, val_auc, val_logloss)
+            self._save_step_checkpoint(
+                total_step, is_best=False, epoch=epoch)
 
             if self.early_stopping.early_stop:
                 logging.info(f"Early stopping at epoch {epoch}")
@@ -384,6 +390,9 @@ class PCVRHyFormerRankingTrainer:
         seq_data: Dict[str, torch.Tensor] = {}
         seq_lens: Dict[str, torch.Tensor] = {}
         seq_time_buckets: Dict[str, torch.Tensor] = {}
+        seq_old_data: Dict[str, torch.Tensor] = {}
+        seq_old_time_buckets: Dict[str, torch.Tensor] = {}
+        seq_old_summary_buckets: Dict[str, torch.Tensor] = {}
         for domain in seq_domains:
             seq_data[domain] = device_batch[domain]
             seq_lens[domain] = device_batch[f'{domain}_len']
@@ -392,6 +401,16 @@ class PCVRHyFormerRankingTrainer:
             seq_time_buckets[domain] = device_batch.get(
                 f'{domain}_time_bucket',
                 torch.zeros(B, L, dtype=torch.long, device=self.device))
+            old_key = f'{domain}_old_data'
+            if old_key in device_batch:
+                seq_old_data[domain] = device_batch[old_key]
+                R = device_batch[old_key].shape[2]
+                seq_old_time_buckets[domain] = device_batch.get(
+                    f'{domain}_old_time_bucket',
+                    torch.zeros(B, R, dtype=torch.long, device=self.device))
+                seq_old_summary_buckets[domain] = device_batch.get(
+                    f'{domain}_old_summary_bucket',
+                    torch.zeros(B, R, dtype=torch.long, device=self.device))
         return ModelInput(
             user_int_feats=device_batch['user_int_feats'],
             item_int_feats=device_batch['item_int_feats'],
@@ -400,6 +419,9 @@ class PCVRHyFormerRankingTrainer:
             seq_data=seq_data,
             seq_lens=seq_lens,
             seq_time_buckets=seq_time_buckets,
+            seq_old_data=seq_old_data,
+            seq_old_time_buckets=seq_old_time_buckets,
+            seq_old_summary_buckets=seq_old_summary_buckets,
             current_time_bucket=device_batch.get(
                 'current_time_bucket',
                 torch.zeros(

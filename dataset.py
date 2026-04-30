@@ -137,6 +137,16 @@ NUM_CURRENT_TIME_BUCKETS = 7 * 24 + 1
 # Current exposure coarse context bucket: day-of-week in UTC+8, plus 0 padding.
 NUM_CURRENT_DAY_BUCKETS = 7 + 1
 
+# Coarse buckets for old-history summary tokens. These are used only to group
+# events beyond the normal recent window; per-event time embeddings still use
+# the finer BUCKET_BOUNDARIES above.
+OLD_SUMMARY_BUCKET_BOUNDARIES = np.array([
+    86400,      # <= 1 day
+    604800,    # <= 7 days
+    2592000,   # <= 30 days
+], dtype=np.int64)
+NUM_OLD_SUMMARY_BUCKETS = len(OLD_SUMMARY_BUCKET_BOUNDARIES) + 1
+
 
 class PCVRParquetDataset(IterableDataset):
     """PCVR dataset that reads raw multi-column Parquet directly.
@@ -159,6 +169,7 @@ class PCVRParquetDataset(IterableDataset):
         row_group_range: Optional[Tuple[int, int]] = None,
         clip_vocab: bool = True,
         is_training: bool = True,
+        old_summary_max_events: int = 0,
     ) -> None:
         """
         Args:
@@ -176,6 +187,9 @@ class PCVRParquetDataset(IterableDataset):
             clip_vocab: if True, clip out-of-bound ids to 0; if False, raise.
             is_training: if True, derive ``label`` from ``label_type == 2``;
                 if False, return an all-zeros label column.
+            old_summary_max_events: number of truncated old sequence events to
+                keep per domain for model-side time-bucket summary pooling.
+                ``0`` disables old-history summary outputs.
         """
         super().__init__()
 
@@ -194,6 +208,7 @@ class PCVRParquetDataset(IterableDataset):
         self.buffer_batches = buffer_batches
         self.clip_vocab = clip_vocab
         self.is_training = is_training
+        self.old_summary_max_events = max(0, int(old_summary_max_events))
         # Out-of-bound statistics:
         #   {(group, col_idx): {'count': N, 'max': M, 'min_oob': M, 'vocab': V}}
         self._oob_stats: Dict[Tuple[str, int], Dict[str, int]] = {}
@@ -227,12 +242,20 @@ class PCVRParquetDataset(IterableDataset):
         self._buf_seq = {}
         self._buf_seq_tb = {}
         self._buf_seq_lens = {}
+        self._buf_old_seq = {}
+        self._buf_old_seq_tb = {}
+        self._buf_old_seq_bucket = {}
         for domain in self.seq_domains:
             max_len = self._seq_maxlen[domain]
             n_feats = len(self.sideinfo_fids[domain])
             self._buf_seq[domain] = np.zeros((B, n_feats, max_len), dtype=np.int64)
             self._buf_seq_tb[domain] = np.zeros((B, max_len), dtype=np.int64)
             self._buf_seq_lens[domain] = np.zeros(B, dtype=np.int64)
+            if self.old_summary_max_events > 0:
+                R = self.old_summary_max_events
+                self._buf_old_seq[domain] = np.zeros((B, n_feats, R), dtype=np.int64)
+                self._buf_old_seq_tb[domain] = np.zeros((B, R), dtype=np.int64)
+                self._buf_old_seq_bucket[domain] = np.zeros((B, R), dtype=np.int64)
 
         # ---- Pre-compute (col_idx, offset, vocab_size) plans for int columns ----
         self._user_int_plan = []  # [(col_idx, dim, offset, vocab_size), ...]
@@ -644,6 +667,8 @@ class PCVRParquetDataset(IterableDataset):
             # Time bucketing.
             time_bucket = self._buf_seq_tb[domain][:B]
             time_bucket[:] = 0
+            ts_offs = None
+            ts_vals = None
             if ts_ci is not None:
                 ts_col = batch.column(ts_ci)
                 ts_offs = ts_col.offsets.to_numpy()
@@ -680,6 +705,77 @@ class PCVRParquetDataset(IterableDataset):
 
             result[f'{domain}_time_bucket'] = torch.from_numpy(time_bucket.copy())
 
+            if self.old_summary_max_events > 0:
+                R = self.old_summary_max_events
+                old_out = self._buf_old_seq[domain][:B]
+                old_out[:] = 0
+                old_time_bucket = self._buf_old_seq_tb[domain][:B]
+                old_time_bucket[:] = 0
+                old_summary_bucket = self._buf_old_seq_bucket[domain][:B]
+                old_summary_bucket[:] = 0
+
+                if ts_offs is not None and ts_vals is not None:
+                    old_ts_padded = np.zeros((B, R), dtype=np.int64)
+                    for i in range(B):
+                        ts_s = int(ts_offs[i])
+                        ts_e = int(ts_offs[i + 1])
+                        raw_len = ts_e - ts_s
+                        old_len = raw_len - max_len
+                        if old_len <= 0:
+                            continue
+                        if old_len <= R:
+                            rel_idx = np.arange(max_len, raw_len, dtype=np.int64)
+                        else:
+                            rel_idx = np.linspace(
+                                max_len, raw_len - 1, R, dtype=np.int64)
+                        ul = rel_idx.shape[0]
+                        old_ts_padded[i, :ul] = ts_vals[ts_s + rel_idx]
+
+                        for c, (offs, vals, _, _) in enumerate(col_data):
+                            feat_s = int(offs[i])
+                            feat_e = int(offs[i + 1])
+                            feat_raw_len = feat_e - feat_s
+                            valid_rel_idx = rel_idx[rel_idx < feat_raw_len]
+                            use_len = valid_rel_idx.shape[0]
+                            if use_len <= 0:
+                                continue
+                            old_out[i, c, :use_len] = vals[feat_s + valid_rel_idx]
+
+                    old_out[old_out <= 0] = 0
+                    for c, (_, _, vs, ci) in enumerate(col_data):
+                        slice_c = old_out[:, c, :]
+                        if vs > 0:
+                            self._record_oob(f'old_seq_{domain}', ci, slice_c, vs)
+                        else:
+                            slice_c[:] = 0
+
+                    ts_expanded = timestamps.reshape(-1, 1)
+                    old_time_diff = np.maximum(ts_expanded - old_ts_padded, 0)
+                    old_raw_buckets = np.clip(
+                        np.searchsorted(BUCKET_BOUNDARIES, old_time_diff.ravel()),
+                        0, len(BUCKET_BOUNDARIES) - 1,
+                    )
+                    old_buckets = old_raw_buckets.reshape(B, R) + 1
+                    old_buckets[old_ts_padded == 0] = 0
+                    old_time_bucket[:] = old_buckets
+
+                    summary_raw = np.clip(
+                        np.searchsorted(
+                            OLD_SUMMARY_BUCKET_BOUNDARIES,
+                            old_time_diff.ravel(),
+                        ),
+                        0, NUM_OLD_SUMMARY_BUCKETS - 1,
+                    )
+                    summary_buckets = summary_raw.reshape(B, R) + 1
+                    summary_buckets[old_ts_padded == 0] = 0
+                    old_summary_bucket[:] = summary_buckets
+
+                result[f'{domain}_old_data'] = torch.from_numpy(old_out.copy())
+                result[f'{domain}_old_time_bucket'] = torch.from_numpy(
+                    old_time_bucket.copy())
+                result[f'{domain}_old_summary_bucket'] = torch.from_numpy(
+                    old_summary_bucket.copy())
+
         return result
 
 
@@ -695,6 +791,7 @@ def get_pcvr_data(
     seed: int = 42,
     clip_vocab: bool = True,
     seq_max_lens: Optional[Dict[str, int]] = None,
+    old_summary_max_events: int = 0,
     **kwargs: Any,
 ) -> Tuple[DataLoader, DataLoader, PCVRParquetDataset]:
     """Create train / valid DataLoaders from raw multi-column Parquet files.
@@ -743,6 +840,7 @@ def get_pcvr_data(
         buffer_batches=buffer_batches,
         row_group_range=(0, n_train_rgs),
         clip_vocab=clip_vocab,
+        old_summary_max_events=old_summary_max_events,
     )
 
     use_cuda = torch.cuda.is_available()
@@ -765,6 +863,7 @@ def get_pcvr_data(
         buffer_batches=0,
         row_group_range=(n_train_rgs, total_rgs),
         clip_vocab=clip_vocab,
+        old_summary_max_events=old_summary_max_events,
     )
     valid_loader = DataLoader(
         valid_dataset, batch_size=None,

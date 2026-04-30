@@ -24,6 +24,7 @@ from dataset import (
     get_pcvr_data,
     NUM_CURRENT_DAY_BUCKETS,
     NUM_CURRENT_TIME_BUCKETS,
+    NUM_OLD_SUMMARY_BUCKETS,
     NUM_TIME_BUCKETS,
 )
 from model import PCVRHyFormer
@@ -62,7 +63,7 @@ def parse_args() -> argparse.Namespace:
                         help='Batch size for both training and validation')
     parser.add_argument('--lr', type=float, default=1e-4,
                         help='Learning rate for dense parameters (AdamW)')
-    parser.add_argument('--num_epochs', type=int, default=999,
+    parser.add_argument('--num_epochs', type=int, default=7,
                         help='Maximum number of training epochs '
                              '(typically terminated earlier by early stopping)')
     parser.add_argument('--patience', type=int, default=5,
@@ -90,6 +91,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--seq_max_lens', type=str,
                         default='seq_a:256,seq_b:256,seq_c:512,seq_d:512',
                         help='Per-domain sequence truncation, format: seq_d:256,seq_c:128')
+    parser.add_argument('--old_summary_max_events', type=int, default=128,
+                        help='Number of truncated old history events kept per '
+                             'domain for time-bucket summary pooling '
+                             '(0 disables old-history summary)')
 
     # Model hyperparameters.
     parser.add_argument('--d_model', type=int, default=64,
@@ -141,6 +146,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--no_current_day_token',
                         dest='use_current_day_token', action='store_false',
                         help='Disable the current exposure day-of-week context token')
+    parser.add_argument('--old_summary_num_buckets', type=int,
+                        default=NUM_OLD_SUMMARY_BUCKETS,
+                        help='Number of coarse old-history summary tokens per '
+                             'sequence domain (effective when '
+                             '--old_summary_max_events > 0)')
     parser.add_argument('--rank_mixer_mode', type=str, default='full',
                         choices=['full', 'ffn_only', 'none'],
                         help='RankMixerBlock mode: '
@@ -273,6 +283,7 @@ def main() -> None:
         buffer_batches=args.buffer_batches,
         seed=args.seed,
         seq_max_lens=seq_max_lens,
+        old_summary_max_events=args.old_summary_max_events,
     )
 
     # ---- NS groups ----
@@ -321,6 +332,9 @@ def main() -> None:
             NUM_CURRENT_TIME_BUCKETS if args.use_current_time_token else 0),
         "num_current_day_buckets": (
             NUM_CURRENT_DAY_BUCKETS if args.use_current_day_token else 0),
+        "old_summary_num_buckets": (
+            args.old_summary_num_buckets
+            if args.old_summary_max_events > 0 else 0),
         "rank_mixer_mode": args.rank_mixer_mode,
         "use_rope": args.use_rope,
         "rope_base": args.rope_base,

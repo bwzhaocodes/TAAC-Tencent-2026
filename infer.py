@@ -30,6 +30,7 @@ from dataset import (
     FeatureSchema,
     NUM_CURRENT_DAY_BUCKETS,
     NUM_CURRENT_TIME_BUCKETS,
+    NUM_OLD_SUMMARY_BUCKETS,
     NUM_TIME_BUCKETS,
     PCVRParquetDataset,
 )
@@ -68,6 +69,7 @@ _FALLBACK_MODEL_CFG = {
     'num_time_buckets': NUM_TIME_BUCKETS,
     'num_current_time_buckets': 0,
     'num_current_day_buckets': 0,
+    'old_summary_num_buckets': 0,
     'rank_mixer_mode': 'full',
     'use_rope': False,
     'rope_base': 10000.0,
@@ -184,6 +186,14 @@ def resolve_model_cfg(train_config: Dict[str, Any]) -> Dict[str, Any]:
                 logging.warning(
                     f"train_config missing both 'num_current_day_buckets' "
                     f"and 'use_current_day_token', using fallback = {cfg[key]}")
+            continue
+        if key == 'old_summary_num_buckets':
+            if 'old_summary_num_buckets' in train_config:
+                cfg[key] = train_config['old_summary_num_buckets']
+            elif int(train_config.get('old_summary_max_events', 0)) > 0:
+                cfg[key] = NUM_OLD_SUMMARY_BUCKETS
+            else:
+                cfg[key] = _FALLBACK_MODEL_CFG[key]
             continue
 
         if key in train_config:
@@ -320,6 +330,9 @@ def _batch_to_model_input(
     seq_data: Dict[str, torch.Tensor] = {}
     seq_lens: Dict[str, torch.Tensor] = {}
     seq_time_buckets: Dict[str, torch.Tensor] = {}
+    seq_old_data: Dict[str, torch.Tensor] = {}
+    seq_old_time_buckets: Dict[str, torch.Tensor] = {}
+    seq_old_summary_buckets: Dict[str, torch.Tensor] = {}
     for domain in seq_domains:
         seq_data[domain] = device_batch[domain]
         seq_lens[domain] = device_batch[f'{domain}_len']
@@ -327,6 +340,16 @@ def _batch_to_model_input(
         seq_time_buckets[domain] = device_batch.get(
             f'{domain}_time_bucket',
             torch.zeros(B, L, dtype=torch.long, device=device))
+        old_key = f'{domain}_old_data'
+        if old_key in device_batch:
+            seq_old_data[domain] = device_batch[old_key]
+            R = device_batch[old_key].shape[2]
+            seq_old_time_buckets[domain] = device_batch.get(
+                f'{domain}_old_time_bucket',
+                torch.zeros(B, R, dtype=torch.long, device=device))
+            seq_old_summary_buckets[domain] = device_batch.get(
+                f'{domain}_old_summary_bucket',
+                torch.zeros(B, R, dtype=torch.long, device=device))
 
     return ModelInput(
         user_int_feats=device_batch['user_int_feats'],
@@ -336,6 +359,9 @@ def _batch_to_model_input(
         seq_data=seq_data,
         seq_lens=seq_lens,
         seq_time_buckets=seq_time_buckets,
+        seq_old_data=seq_old_data,
+        seq_old_time_buckets=seq_old_time_buckets,
+        seq_old_summary_buckets=seq_old_summary_buckets,
         current_time_bucket=device_batch.get(
             'current_time_bucket',
             torch.zeros(
@@ -392,6 +418,7 @@ def main() -> None:
         shuffle=False,
         buffer_batches=0,
         is_training=False,
+        old_summary_max_events=int(train_config.get('old_summary_max_events', 0)),
     )
     total_test_samples = test_dataset.num_rows
     logging.info(f"Total test samples: {total_test_samples}")

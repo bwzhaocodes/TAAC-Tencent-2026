@@ -16,6 +16,9 @@ class ModelInput(NamedTuple):
     seq_data: dict        # {domain: tensor [B, S, L]}
     seq_lens: dict        # {domain: tensor [B]}
     seq_time_buckets: dict  # {domain: tensor [B, L]}
+    seq_old_data: dict  # {domain: tensor [B, S, R]}
+    seq_old_time_buckets: dict  # {domain: tensor [B, R]}
+    seq_old_summary_buckets: dict  # {domain: tensor [B, R]}
     current_time_bucket: torch.Tensor  # [B]
     current_day_bucket: torch.Tensor  # [B]
 
@@ -573,7 +576,7 @@ class TransformerEncoder(nn.Module):
             nn.GELU(),
             nn.Dropout(dropout),
             nn.Linear(hidden_dim, d_model),
-            nn.Dropout(dropout)
+            nn.Dropout(dropout),
         )
 
     def forward(
@@ -1224,6 +1227,7 @@ class PCVRHyFormer(nn.Module):
         num_time_buckets: int = 65,
         num_current_time_buckets: int = 0,
         num_current_day_buckets: int = 0,
+        old_summary_num_buckets: int = 0,
         rank_mixer_mode: str = 'full',
         use_rope: bool = False,
         rope_base: float = 10000.0,
@@ -1245,6 +1249,7 @@ class PCVRHyFormer(nn.Module):
         self.num_time_buckets = num_time_buckets
         self.num_current_time_buckets = num_current_time_buckets
         self.num_current_day_buckets = num_current_day_buckets
+        self.old_summary_num_buckets = old_summary_num_buckets
         self.rank_mixer_mode = rank_mixer_mode
         self.use_rope = use_rope
         self.emb_skip_threshold = emb_skip_threshold
@@ -1620,6 +1625,58 @@ class PCVRHyFormer(nn.Module):
         mask = torch.cat([mask, valid_token_mask], dim=1)
         return tokens, mask
 
+    def _append_old_summary_tokens(
+        self,
+        domain: str,
+        tokens: torch.Tensor,
+        mask: torch.Tensor,
+        inputs: ModelInput,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Append pooled old-history tokens grouped by coarse recency bucket."""
+        if self.old_summary_num_buckets <= 0:
+            return tokens, mask
+        if domain not in inputs.seq_old_data:
+            return tokens, mask
+
+        old_seq = inputs.seq_old_data[domain]
+        if old_seq.numel() == 0 or old_seq.shape[-1] == 0:
+            return tokens, mask
+
+        old_time_bucket = inputs.seq_old_time_buckets.get(domain)
+        if old_time_bucket is None:
+            old_time_bucket = old_seq.new_zeros(
+                (old_seq.shape[0], old_seq.shape[-1]), dtype=torch.long)
+
+        old_summary_bucket = inputs.seq_old_summary_buckets.get(domain)
+        if old_summary_bucket is None:
+            return tokens, mask
+
+        old_tokens = self._embed_seq_domain(
+            old_seq,
+            self._seq_embs[domain],
+            self._seq_proj[domain],
+            self._seq_is_id[domain],
+            self._seq_emb_index[domain],
+            old_time_bucket,
+        )
+
+        summary_tokens = []
+        summary_masks = []
+        for bucket_id in range(1, self.old_summary_num_buckets + 1):
+            valid = old_summary_bucket == bucket_id
+            weight = valid.unsqueeze(-1).to(old_tokens.dtype)
+            count = weight.sum(dim=1)
+            pooled = (old_tokens * weight).sum(dim=1) / count.clamp(min=1.0)
+            pooled = pooled * (count > 0).to(old_tokens.dtype)
+            summary_tokens.append(pooled)
+            summary_masks.append(count.squeeze(-1) <= 0)
+
+        old_summary_tokens = torch.stack(summary_tokens, dim=1)
+        old_summary_mask = torch.stack(summary_masks, dim=1)
+        tokens = torch.cat([tokens, old_summary_tokens], dim=1)
+        mask = torch.cat([mask, old_summary_mask], dim=1)
+        return tokens, mask
+
     def _make_padding_mask(
         self, seq_len: torch.Tensor, max_len: int
     ) -> torch.Tensor:
@@ -1705,6 +1762,8 @@ class PCVRHyFormer(nn.Module):
                 self._seq_is_id[domain], self._seq_emb_index[domain],
                 inputs.seq_time_buckets[domain])
             mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
+            tokens, mask = self._append_old_summary_tokens(
+                domain, tokens, mask, inputs)
             tokens, mask = self._append_current_time_token(
                 tokens, mask, inputs.current_time_bucket, inputs.current_day_bucket)
             seq_tokens_list.append(tokens)
@@ -1749,6 +1808,8 @@ class PCVRHyFormer(nn.Module):
                 self._seq_is_id[domain], self._seq_emb_index[domain],
                 inputs.seq_time_buckets[domain])
             mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
+            tokens, mask = self._append_old_summary_tokens(
+                domain, tokens, mask, inputs)
             tokens, mask = self._append_current_time_token(
                 tokens, mask, inputs.current_time_bucket, inputs.current_day_bucket)
             seq_tokens_list.append(tokens)
