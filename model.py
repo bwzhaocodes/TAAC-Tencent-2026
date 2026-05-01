@@ -119,6 +119,21 @@ class SwiGLU(nn.Module):
         return x
 
 
+class Qwen3GatedMLP(nn.Module):
+    """Qwen/LLaMA-style gated MLP: down(SiLU(gate(x)) * up(x))."""
+
+    def __init__(self, hidden_size: int, intermediate_size: int) -> None:
+        super().__init__()
+        self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate = F.silu(self.gate_proj(x))
+        up = self.up_proj(x)
+        return self.down_proj(gate * up)
+
+
 class RoPEMultiheadAttention(nn.Module):
     """Multi-head attention with Rotary Position Embedding support.
 
@@ -572,10 +587,7 @@ class TransformerEncoder(nn.Module):
 
         hidden_dim = d_model * hidden_mult
         self.ffn = nn.Sequential(
-            nn.Linear(d_model, hidden_dim),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_dim, d_model),
+            Qwen3GatedMLP(d_model, hidden_dim),
             nn.Dropout(dropout),
         )
 
