@@ -21,6 +21,7 @@ import torch
 from utils import set_seed, EarlyStopping, create_logger
 from dataset import (
     FeatureSchema,
+    ITEM_FREQ_FEATURE_ID,
     get_pcvr_data,
     NUM_CURRENT_DAY_BUCKETS,
     NUM_CURRENT_TIME_BUCKETS,
@@ -95,6 +96,12 @@ def parse_args() -> argparse.Namespace:
                         help='Number of truncated old history events kept per '
                              'domain for time-bucket summary pooling '
                              '(0 disables old-history summary)')
+    parser.add_argument('--use_item_freq_bucket', action='store_true', default=True,
+                        help='Add train-set item exposure frequency bucket as '
+                             'one synthetic item-side sparse feature (default on)')
+    parser.add_argument('--no_item_freq_bucket',
+                        dest='use_item_freq_bucket', action='store_false',
+                        help='Disable synthetic item exposure frequency bucket')
 
     # Model hyperparameters.
     parser.add_argument('--d_model', type=int, default=64,
@@ -272,6 +279,11 @@ def main() -> None:
             seq_max_lens[k.strip()] = int(v.strip())
         logging.info(f"Seq max_lens override: {seq_max_lens}")
 
+    args.item_freq_bucket_path = (
+        os.path.join(args.ckpt_dir, 'item_freq_buckets.npz')
+        if args.use_item_freq_bucket else ''
+    )
+
     logging.info("Using Parquet data format (IterableDataset)")
     train_loader, valid_loader, pcvr_dataset = get_pcvr_data(
         data_dir=args.data_dir,
@@ -284,6 +296,8 @@ def main() -> None:
         seed=args.seed,
         seq_max_lens=seq_max_lens,
         old_summary_max_events=args.old_summary_max_events,
+        use_item_freq_bucket=args.use_item_freq_bucket,
+        item_freq_bucket_path=args.item_freq_bucket_path or None,
     )
 
     # ---- NS groups ----
@@ -301,6 +315,17 @@ def main() -> None:
         logging.info("No NS groups JSON found, using default: each feature as one group")
         user_ns_groups = [[i] for i in range(len(pcvr_dataset.user_int_schema.entries))]
         item_ns_groups = [[i] for i in range(len(pcvr_dataset.item_int_schema.entries))]
+
+    if args.use_item_freq_bucket:
+        item_fid_to_idx = {
+            fid: i for i, (fid, _, _) in enumerate(pcvr_dataset.item_int_schema.entries)
+        }
+        item_freq_idx = item_fid_to_idx.get(ITEM_FREQ_FEATURE_ID)
+        if item_freq_idx is not None and not any(
+            item_freq_idx in group for group in item_ns_groups
+        ):
+            item_ns_groups.append([item_freq_idx])
+            logging.info("Added synthetic item_freq_bucket as singleton item NS group")
 
     # ---- Build model ----
     user_int_feature_specs = build_feature_specs(
@@ -391,6 +416,7 @@ def main() -> None:
         writer=writer,
         schema_path=schema_path,
         ns_groups_path=args.ns_groups_json if args.ns_groups_json and os.path.exists(args.ns_groups_json) else None,
+        item_freq_path=args.item_freq_bucket_path if args.use_item_freq_bucket else None,
         eval_every_n_steps=args.eval_every_n_steps,
         train_config=vars(args),
     )

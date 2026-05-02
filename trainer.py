@@ -57,6 +57,7 @@ class PCVRHyFormerRankingTrainer:
         writer: Optional[Any] = None,
         schema_path: Optional[str] = None,
         ns_groups_path: Optional[str] = None,
+        item_freq_path: Optional[str] = None,
         eval_every_n_steps: int = 0,
         train_config: Optional[Dict[str, Any]] = None,
     ) -> None:
@@ -72,6 +73,7 @@ class PCVRHyFormerRankingTrainer:
         # makes the checkpoint self-contained for evaluation environments that
         # do not ship ns_groups.json separately.
         self.ns_groups_path: Optional[str] = ns_groups_path
+        self.item_freq_path: Optional[str] = item_freq_path
 
         # Dual optimizer: Adagrad for sparse Embeddings, AdamW for dense params.
         self.sparse_optimizer: Optional[torch.optim.Optimizer]
@@ -131,7 +133,7 @@ class PCVRHyFormerRankingTrainer:
     def _write_sidecar_files(self, ckpt_dir: str) -> None:
         """Write sidecar files next to a ``model.pt``.
 
-        Currently persists up to three files, all overwritten on every call:
+        Currently persists sidecar files, all overwritten on every call:
 
         - ``schema.json`` (copied from ``self.schema_path``): feature layout
           metadata needed to rebuild the Parquet dataset.
@@ -146,6 +148,9 @@ class PCVRHyFormerRankingTrainer:
           rewritten to the bare filename so that ``infer.py`` resolves it
           against ``ckpt_dir`` rather than the original absolute path on
           the training machine.
+        - ``item_freq_buckets.npz`` (copied from ``self.item_freq_path`` when
+          the item frequency feature is enabled): train-set item frequency
+          lookup needed to rebuild the synthetic feature during inference.
         """
         os.makedirs(ckpt_dir, exist_ok=True)
         if self.schema_path and os.path.exists(self.schema_path):
@@ -156,17 +161,26 @@ class PCVRHyFormerRankingTrainer:
             shutil.copy2(self.ns_groups_path, ckpt_dir)
             ns_groups_copied = True
 
+        item_freq_copied = False
+        if self.item_freq_path and os.path.exists(self.item_freq_path):
+            shutil.copy2(self.item_freq_path, ckpt_dir)
+            item_freq_copied = True
+
         if self.train_config:
             import json
             cfg_to_dump = self.train_config
-            if ns_groups_copied:
+            if ns_groups_copied or item_freq_copied:
                 # Override the stored path to a filename relative to ckpt_dir;
                 # infer.py already falls back to `<ckpt_dir>/<basename>` when
                 # the recorded path is not absolute, which keeps the ckpt
                 # portable across hosts.
                 cfg_to_dump = dict(self.train_config)
+            if ns_groups_copied:
                 cfg_to_dump['ns_groups_json'] = os.path.basename(
                     self.ns_groups_path)
+            if item_freq_copied:
+                cfg_to_dump['item_freq_bucket_path'] = os.path.basename(
+                    self.item_freq_path)
             with open(os.path.join(ckpt_dir, 'train_config.json'), 'w') as f:
                 json.dump(cfg_to_dump, f, indent=2)
 

@@ -147,6 +147,68 @@ OLD_SUMMARY_BUCKET_BOUNDARIES = np.array([
 ], dtype=np.int64)
 NUM_OLD_SUMMARY_BUCKETS = len(OLD_SUMMARY_BUCKET_BOUNDARIES) + 1
 
+# Synthetic item-side feature: bucketized training-set item exposure count.
+ITEM_FREQ_FEATURE_ID = 900001
+ITEM_FREQ_BUCKET_BOUNDARIES = np.array([
+    1, 2, 4, 8, 16, 32, 64, 128,
+    256, 512, 1024, 2048, 4096, 8192,
+    16384, 32768,
+], dtype=np.int64)
+# 0 = unknown/unseen; 1..len(boundaries)+1 are count buckets.
+NUM_ITEM_FREQ_BUCKETS = len(ITEM_FREQ_BUCKET_BOUNDARIES) + 2
+
+
+def bucketize_item_freq_counts(
+    counts: "npt.NDArray[np.int64]",
+) -> "npt.NDArray[np.int64]":
+    """Map positive item exposure counts to stable log-scale bucket ids."""
+    buckets = (
+        np.searchsorted(ITEM_FREQ_BUCKET_BOUNDARIES, counts, side='left') + 1
+    ).astype(np.int64)
+    return np.clip(buckets, 1, NUM_ITEM_FREQ_BUCKETS - 1)
+
+
+def build_item_freq_buckets_from_row_groups(
+    rg_info: List[Tuple[str, int, int]],
+    output_path: Optional[str] = None,
+) -> Tuple["npt.NDArray[np.int64]", "npt.NDArray[np.int64]"]:
+    """Count train-set item_id frequency and return sorted ids + bucket ids."""
+    counts: Dict[int, int] = {}
+    for file_path, rg_idx, _ in rg_info:
+        pf = pq.ParquetFile(file_path)
+        for batch in pf.iter_batches(
+            batch_size=65536,
+            row_groups=[rg_idx],
+            columns=['item_id'],
+        ):
+            arr = batch.column(0).to_numpy(zero_copy_only=False).astype(np.int64)
+            unique, cnt = np.unique(arr, return_counts=True)
+            for item_id, n in zip(unique.tolist(), cnt.tolist()):
+                counts[int(item_id)] = counts.get(int(item_id), 0) + int(n)
+
+    item_ids = np.array(sorted(counts.keys()), dtype=np.int64)
+    item_counts = np.array(
+        [counts[int(item_id)] for item_id in item_ids],
+        dtype=np.int64,
+    )
+    buckets = bucketize_item_freq_counts(item_counts)
+    if output_path:
+        output_dir = os.path.dirname(output_path)
+        if output_dir:
+            os.makedirs(output_dir, exist_ok=True)
+        np.savez_compressed(output_path, item_ids=item_ids, buckets=buckets)
+        logging.info(
+            f"Saved item frequency buckets: {len(item_ids)} items -> {output_path}")
+    return item_ids, buckets
+
+
+def load_item_freq_buckets(
+    path: str,
+) -> Tuple["npt.NDArray[np.int64]", "npt.NDArray[np.int64]"]:
+    """Load sorted item_id ids and bucket ids from an npz sidecar file."""
+    data = np.load(path)
+    return data['item_ids'].astype(np.int64), data['buckets'].astype(np.int64)
+
 
 class PCVRParquetDataset(IterableDataset):
     """PCVR dataset that reads raw multi-column Parquet directly.
@@ -170,6 +232,8 @@ class PCVRParquetDataset(IterableDataset):
         clip_vocab: bool = True,
         is_training: bool = True,
         old_summary_max_events: int = 0,
+        item_freq_item_ids: Optional["npt.NDArray[np.int64]"] = None,
+        item_freq_buckets: Optional["npt.NDArray[np.int64]"] = None,
     ) -> None:
         """
         Args:
@@ -190,6 +254,8 @@ class PCVRParquetDataset(IterableDataset):
             old_summary_max_events: number of truncated old sequence events to
                 keep per domain for model-side time-bucket summary pooling.
                 ``0`` disables old-history summary outputs.
+            item_freq_item_ids/item_freq_buckets: optional sorted lookup arrays
+                for the synthetic item exposure-frequency bucket feature.
         """
         super().__init__()
 
@@ -209,6 +275,18 @@ class PCVRParquetDataset(IterableDataset):
         self.clip_vocab = clip_vocab
         self.is_training = is_training
         self.old_summary_max_events = max(0, int(old_summary_max_events))
+        self.use_item_freq_bucket = (
+            item_freq_item_ids is not None and item_freq_buckets is not None
+        )
+        self.item_freq_item_ids = (
+            np.asarray(item_freq_item_ids, dtype=np.int64)
+            if self.use_item_freq_bucket else None
+        )
+        self.item_freq_buckets = (
+            np.asarray(item_freq_buckets, dtype=np.int64)
+            if self.use_item_freq_bucket else None
+        )
+        self.item_freq_offset: Optional[int] = None
         # Out-of-bound statistics:
         #   {(group, col_idx): {'count': N, 'max': M, 'min_oob': M, 'vocab': V}}
         self._oob_stats: Dict[Tuple[str, int], Dict[str, int]] = {}
@@ -318,6 +396,10 @@ class PCVRParquetDataset(IterableDataset):
         for fid, vs, dim in self._item_int_cols:
             self.item_int_schema.add(fid, dim)
             self.item_int_vocab_sizes.extend([vs] * dim)
+        if self.use_item_freq_bucket:
+            self.item_freq_offset = self.item_int_schema.total_dim
+            self.item_int_schema.add(ITEM_FREQ_FEATURE_ID, 1)
+            self.item_int_vocab_sizes.append(NUM_ITEM_FREQ_BUCKETS)
 
         # ---- user_dense: [[fid, dim], ...] ----
         self._user_dense_cols: List[List[int]] = raw['user_dense']
@@ -596,6 +678,20 @@ class PCVRParquetDataset(IterableDataset):
                 else:
                     padded[:] = 0
                 item_int[:, offset:offset + dim] = padded
+        if self.use_item_freq_bucket:
+            item_ids = batch.column(self._col_idx['item_id']).to_numpy(
+                zero_copy_only=False).astype(np.int64)
+            freq_buckets = np.zeros(B, dtype=np.int64)
+            if len(self.item_freq_item_ids) > 0:
+                idx = np.searchsorted(self.item_freq_item_ids, item_ids)
+                safe_idx = np.minimum(idx, len(self.item_freq_item_ids) - 1)
+                valid = (
+                    (idx < len(self.item_freq_item_ids))
+                    & (self.item_freq_item_ids[safe_idx] == item_ids)
+                )
+                if valid.any():
+                    freq_buckets[valid] = self.item_freq_buckets[idx[valid]]
+            item_int[:, self.item_freq_offset] = freq_buckets
 
         # ---- user_dense ----
         user_dense = self._buf_user_dense[:B]
@@ -792,6 +888,8 @@ def get_pcvr_data(
     clip_vocab: bool = True,
     seq_max_lens: Optional[Dict[str, int]] = None,
     old_summary_max_events: int = 0,
+    use_item_freq_bucket: bool = False,
+    item_freq_bucket_path: Optional[str] = None,
     **kwargs: Any,
 ) -> Tuple[DataLoader, DataLoader, PCVRParquetDataset]:
     """Create train / valid DataLoaders from raw multi-column Parquet files.
@@ -831,6 +929,14 @@ def get_pcvr_data(
     logging.info(f"Row Group split: {n_train_rgs} train ({train_rows} rows), "
                  f"{n_valid_rgs} valid ({valid_rows} rows)")
 
+    item_freq_item_ids = None
+    item_freq_buckets = None
+    if use_item_freq_bucket:
+        item_freq_item_ids, item_freq_buckets = build_item_freq_buckets_from_row_groups(
+            rg_info[:n_train_rgs],
+            output_path=item_freq_bucket_path,
+        )
+
     train_dataset = PCVRParquetDataset(
         parquet_path=data_dir,
         schema_path=schema_path,
@@ -841,6 +947,8 @@ def get_pcvr_data(
         row_group_range=(0, n_train_rgs),
         clip_vocab=clip_vocab,
         old_summary_max_events=old_summary_max_events,
+        item_freq_item_ids=item_freq_item_ids,
+        item_freq_buckets=item_freq_buckets,
     )
 
     use_cuda = torch.cuda.is_available()
@@ -864,6 +972,8 @@ def get_pcvr_data(
         row_group_range=(n_train_rgs, total_rgs),
         clip_vocab=clip_vocab,
         old_summary_max_events=old_summary_max_events,
+        item_freq_item_ids=item_freq_item_ids,
+        item_freq_buckets=item_freq_buckets,
     )
     valid_loader = DataLoader(
         valid_dataset, batch_size=None,

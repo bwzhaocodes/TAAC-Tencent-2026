@@ -28,11 +28,13 @@ from torch.utils.data import DataLoader
 
 from dataset import (
     FeatureSchema,
+    ITEM_FREQ_FEATURE_ID,
     NUM_CURRENT_DAY_BUCKETS,
     NUM_CURRENT_TIME_BUCKETS,
     NUM_OLD_SUMMARY_BUCKETS,
     NUM_TIME_BUCKETS,
     PCVRParquetDataset,
+    load_item_freq_buckets,
 )
 from model import PCVRHyFormer, ModelInput
 
@@ -260,6 +262,15 @@ def build_model(
         user_ns_groups = [[i] for i in range(len(dataset.user_int_schema.entries))]
         item_ns_groups = [[i] for i in range(len(dataset.item_int_schema.entries))]
 
+    if ITEM_FREQ_FEATURE_ID in dataset.item_int_schema.feature_ids:
+        item_fid_to_idx = {
+            fid: i for i, (fid, _, _) in enumerate(dataset.item_int_schema.entries)
+        }
+        item_freq_idx = item_fid_to_idx[ITEM_FREQ_FEATURE_ID]
+        if not any(item_freq_idx in group for group in item_ns_groups):
+            item_ns_groups.append([item_freq_idx])
+            logging.info("Added synthetic item_freq_bucket as singleton item NS group")
+
     # Feature specs.
     user_int_feature_specs = build_feature_specs(
         dataset.user_int_schema, dataset.user_int_vocab_sizes)
@@ -410,6 +421,23 @@ def main() -> None:
     batch_size = int(train_config.get('batch_size', _FALLBACK_BATCH_SIZE))
     num_workers = int(train_config.get('num_workers', _FALLBACK_NUM_WORKERS))
 
+    item_freq_item_ids = None
+    item_freq_buckets = None
+    if train_config.get('use_item_freq_bucket', False):
+        item_freq_path = train_config.get(
+            'item_freq_bucket_path') or 'item_freq_buckets.npz'
+        local_candidate = os.path.join(model_dir, os.path.basename(item_freq_path))
+        if os.path.exists(local_candidate):
+            item_freq_path = local_candidate
+        elif not os.path.exists(item_freq_path):
+            raise FileNotFoundError(
+                "use_item_freq_bucket=True but item frequency sidecar not found: "
+                f"{local_candidate} or {item_freq_path}")
+        item_freq_item_ids, item_freq_buckets = load_item_freq_buckets(item_freq_path)
+        logging.info(
+            f"Loaded item frequency buckets: {len(item_freq_item_ids)} items "
+            f"from {item_freq_path}")
+
     test_dataset = PCVRParquetDataset(
         parquet_path=data_dir,
         schema_path=schema_path,
@@ -419,6 +447,8 @@ def main() -> None:
         buffer_batches=0,
         is_training=False,
         old_summary_max_events=int(train_config.get('old_summary_max_events', 0)),
+        item_freq_item_ids=item_freq_item_ids,
+        item_freq_buckets=item_freq_buckets,
     )
     total_test_samples = test_dataset.num_rows
     logging.info(f"Total test samples: {total_test_samples}")
