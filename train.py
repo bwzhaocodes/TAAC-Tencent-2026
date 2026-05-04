@@ -31,6 +31,8 @@ from dataset import (
 from model import PCVRHyFormer
 from trainer import PCVRHyFormerRankingTrainer
 
+SIMPLE_DENSE_NORM_FIDS = [62, 63, 64, 65, 66]
+
 
 def build_feature_specs(
     schema: FeatureSchema,
@@ -44,6 +46,20 @@ def build_feature_specs(
         vs = max(per_position_vocab_sizes[offset:offset + length])
         specs.append((vs, offset, length))
     return specs
+
+
+def build_simple_dense_norm_slices(
+    schema: FeatureSchema,
+) -> Tuple[List[int], List[int]]:
+    """Return flattened user_dense offsets for the high-range 62-66 fields."""
+    offsets: List[int] = []
+    lengths: List[int] = []
+    for fid in SIMPLE_DENSE_NORM_FIDS:
+        if fid in schema.feature_ids:
+            offset, length = schema.get_offset_length(fid)
+            offsets.append(int(offset))
+            lengths.append(int(length))
+    return offsets, lengths
 
 
 def parse_args() -> argparse.Namespace:
@@ -102,6 +118,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--no_item_freq_bucket',
                         dest='use_item_freq_bucket', action='store_false',
                         help='Disable synthetic item exposure frequency bucket')
+    parser.add_argument('--use_simple_dense_norm',
+                        action='store_true', default=True,
+                        help='Apply smooth clip + learnable affine to the '
+                             'flattened user dense feature vector (default on)')
+    parser.add_argument('--no_simple_dense_norm',
+                        dest='use_simple_dense_norm', action='store_false',
+                        help='Disable simple user dense normalization')
 
     # Model hyperparameters.
     parser.add_argument('--d_model', type=int, default=64,
@@ -332,6 +355,17 @@ def main() -> None:
         pcvr_dataset.user_int_schema, pcvr_dataset.user_int_vocab_sizes)
     item_int_feature_specs = build_feature_specs(
         pcvr_dataset.item_int_schema, pcvr_dataset.item_int_vocab_sizes)
+    simple_dense_norm_offsets, simple_dense_norm_lengths = (
+        build_simple_dense_norm_slices(pcvr_dataset.user_dense_schema)
+        if args.use_simple_dense_norm else ([], [])
+    )
+    if args.use_simple_dense_norm:
+        logging.info(
+            "SimpleDenseNorm target fids=%s offsets=%s lengths=%s",
+            SIMPLE_DENSE_NORM_FIDS,
+            simple_dense_norm_offsets,
+            simple_dense_norm_lengths,
+        )
 
     model_args = {
         "user_int_feature_specs": user_int_feature_specs,
@@ -368,6 +402,9 @@ def main() -> None:
         "ns_tokenizer_type": args.ns_tokenizer_type,
         "user_ns_tokens": args.user_ns_tokens,
         "item_ns_tokens": args.item_ns_tokens,
+        "use_simple_dense_norm": args.use_simple_dense_norm,
+        "simple_dense_norm_offsets": simple_dense_norm_offsets,
+        "simple_dense_norm_lengths": simple_dense_norm_lengths,
     }
 
     model = PCVRHyFormer(**model_args).to(args.device)

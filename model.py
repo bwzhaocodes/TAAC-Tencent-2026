@@ -134,6 +134,45 @@ class Qwen3GatedMLP(nn.Module):
         return self.down_proj(gate * up)
 
 
+class SimpleDenseNorm(nn.Module):
+    """Smooth clip + learnable affine for selected dense numeric slices."""
+
+    def __init__(
+        self,
+        dim: int,
+        offsets: List[int],
+        lengths: List[int],
+    ) -> None:
+        super().__init__()
+        if len(offsets) != len(lengths):
+            raise ValueError("SimpleDenseNorm offsets and lengths must match")
+        self.offsets = [int(x) for x in offsets]
+        self.lengths = [int(x) for x in lengths]
+        self.scale = nn.Parameter(torch.ones(1, dim))
+        self.bias = nn.Parameter(torch.zeros(1, dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if not self.offsets:
+            return x
+        scale = self.scale.to(device=x.device, dtype=x.dtype)
+        bias = self.bias.to(device=x.device, dtype=x.dtype)
+        parts = []
+        cursor = 0
+        for offset, length in zip(self.offsets, self.lengths):
+            if offset > cursor:
+                parts.append(x[:, cursor:offset])
+            seg = x[:, offset:offset + length]
+            seg = seg / torch.sqrt(1.0 + (seg / 3.0).pow(2))
+            parts.append(
+                scale[:, offset:offset + length] * seg
+                + bias[:, offset:offset + length]
+            )
+            cursor = offset + length
+        if cursor < x.shape[1]:
+            parts.append(x[:, cursor:])
+        return torch.cat(parts, dim=1)
+
+
 class RoPEMultiheadAttention(nn.Module):
     """Multi-head attention with Rotary Position Embedding support.
 
@@ -1249,6 +1288,9 @@ class PCVRHyFormer(nn.Module):
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
         item_ns_tokens: int = 0,
+        use_simple_dense_norm: bool = False,
+        simple_dense_norm_offsets: Optional[List[int]] = None,
+        simple_dense_norm_lengths: Optional[List[int]] = None,
     ) -> None:
         super().__init__()
 
@@ -1267,6 +1309,7 @@ class PCVRHyFormer(nn.Module):
         self.emb_skip_threshold = emb_skip_threshold
         self.seq_id_threshold = seq_id_threshold
         self.ns_tokenizer_type = ns_tokenizer_type
+        self.use_simple_dense_norm = use_simple_dense_norm
 
         # ================== NS Tokens Construction ==================
 
@@ -1321,6 +1364,15 @@ class PCVRHyFormer(nn.Module):
         # User dense feature projection (if available)
         self.has_user_dense = user_dense_dim > 0
         if self.has_user_dense:
+            self.user_dense_norm = (
+                SimpleDenseNorm(
+                    user_dense_dim,
+                    simple_dense_norm_offsets or [],
+                    simple_dense_norm_lengths or [],
+                )
+                if use_simple_dense_norm and simple_dense_norm_offsets
+                else nn.Identity()
+            )
             self.user_dense_proj = nn.Sequential(
                 nn.Linear(user_dense_dim, d_model),
                 nn.LayerNorm(d_model),
@@ -1755,7 +1807,10 @@ class PCVRHyFormer(nn.Module):
 
         ns_parts = [user_ns]
         if self.has_user_dense:
-            user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)  # (B, 1, D)
+            user_dense_tok = F.silu(
+                self.user_dense_proj(
+                    self.user_dense_norm(inputs.user_dense_feats))
+            ).unsqueeze(1)  # (B, 1, D)
             ns_parts.append(user_dense_tok)
         ns_parts.append(item_ns)
         if self.has_item_dense:
@@ -1802,7 +1857,10 @@ class PCVRHyFormer(nn.Module):
 
         ns_parts = [user_ns]
         if self.has_user_dense:
-            user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)
+            user_dense_tok = F.silu(
+                self.user_dense_proj(
+                    self.user_dense_norm(inputs.user_dense_feats))
+            ).unsqueeze(1)
             ns_parts.append(user_dense_tok)
         ns_parts.append(item_ns)
         if self.has_item_dense:

@@ -80,6 +80,7 @@ _FALLBACK_MODEL_CFG = {
     'ns_tokenizer_type': 'rankmixer',
     'user_ns_tokens': 0,
     'item_ns_tokens': 0,
+    'use_simple_dense_norm': False,
 }
 
 _FALLBACK_SEQ_MAX_LENS = 'seq_a:256,seq_b:256,seq_c:512,seq_d:512'
@@ -90,6 +91,8 @@ _FALLBACK_NUM_WORKERS = 16
 # Hyperparameter keys used to build the model. Everything else in
 # ``train_config.json`` is ignored when constructing ``PCVRHyFormer``.
 _MODEL_CFG_KEYS = list(_FALLBACK_MODEL_CFG.keys())
+
+SIMPLE_DENSE_NORM_FIDS = [62, 63, 64, 65, 66]
 
 
 def build_feature_specs(
@@ -104,6 +107,20 @@ def build_feature_specs(
         vs = max(per_position_vocab_sizes[offset:offset + length])
         specs.append((vs, offset, length))
     return specs
+
+
+def build_simple_dense_norm_slices(
+    schema: FeatureSchema,
+) -> Tuple[List[int], List[int]]:
+    """Return flattened user_dense offsets for the high-range 62-66 fields."""
+    offsets: List[int] = []
+    lengths: List[int] = []
+    for fid in SIMPLE_DENSE_NORM_FIDS:
+        if fid in schema.feature_ids:
+            offset, length = schema.get_offset_length(fid)
+            offsets.append(int(offset))
+            lengths.append(int(length))
+    return offsets, lengths
 
 
 def _parse_seq_max_lens(sml_str: str) -> Dict[str, int]:
@@ -276,6 +293,17 @@ def build_model(
         dataset.user_int_schema, dataset.user_int_vocab_sizes)
     item_int_feature_specs = build_feature_specs(
         dataset.item_int_schema, dataset.item_int_vocab_sizes)
+    simple_dense_norm_offsets, simple_dense_norm_lengths = (
+        build_simple_dense_norm_slices(dataset.user_dense_schema)
+        if model_cfg.get('use_simple_dense_norm', False) else ([], [])
+    )
+    if model_cfg.get('use_simple_dense_norm', False):
+        logging.info(
+            "SimpleDenseNorm target fids=%s offsets=%s lengths=%s",
+            SIMPLE_DENSE_NORM_FIDS,
+            simple_dense_norm_offsets,
+            simple_dense_norm_lengths,
+        )
 
     logging.info(f"Building PCVRHyFormer with cfg: {model_cfg}")
     model = PCVRHyFormer(
@@ -287,6 +315,8 @@ def build_model(
         user_ns_groups=user_ns_groups,
         item_ns_groups=item_ns_groups,
         **model_cfg,
+        simple_dense_norm_offsets=simple_dense_norm_offsets,
+        simple_dense_norm_lengths=simple_dense_norm_lengths,
     ).to(device)
 
     return model
