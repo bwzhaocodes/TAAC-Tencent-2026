@@ -8,6 +8,8 @@ import os
 import glob
 import shutil
 import logging
+import json
+from contextlib import contextmanager
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
@@ -20,6 +22,61 @@ from sklearn.metrics import roc_auc_score
 
 from utils import sigmoid_focal_loss, EarlyStopping
 from model import ModelInput
+
+
+class DenseOnlyEMA:
+    """Exponential moving average for non-sparse model parameters only."""
+
+    def __init__(
+        self,
+        model: nn.Module,
+        sparse_params: list[nn.Parameter],
+        decay: float,
+    ) -> None:
+        self.decay = float(decay)
+        sparse_ptrs = {p.data_ptr() for p in sparse_params}
+        self.params = [
+            (name, p)
+            for name, p in model.named_parameters()
+            if p.requires_grad and p.data_ptr() not in sparse_ptrs
+        ]
+        self.shadow: Dict[str, torch.Tensor] = {
+            name: p.detach().clone()
+            for name, p in self.params
+        }
+        self.backup: Dict[str, torch.Tensor] = {}
+        ema_param_count = sum(p.numel() for _, p in self.params)
+        logging.info(
+            "Dense-only EMA enabled: %d tensors, %d parameters, decay=%.6f",
+            len(self.params),
+            ema_param_count,
+            self.decay,
+        )
+
+    @torch.no_grad()
+    def update(self) -> None:
+        for name, p in self.params:
+            self.shadow[name].mul_(self.decay).add_(
+                p.detach(), alpha=1.0 - self.decay)
+
+    @torch.no_grad()
+    def apply_shadow(self) -> None:
+        if self.backup:
+            raise RuntimeError("EMA shadow weights are already applied")
+        self.backup = {
+            name: p.detach().clone()
+            for name, p in self.params
+        }
+        for name, p in self.params:
+            p.copy_(self.shadow[name])
+
+    @torch.no_grad()
+    def restore(self) -> None:
+        if not self.backup:
+            return
+        for name, p in self.params:
+            p.copy_(self.backup[name])
+        self.backup = {}
 
 
 class PCVRHyFormerRankingTrainer:
@@ -60,6 +117,9 @@ class PCVRHyFormerRankingTrainer:
         item_freq_path: Optional[str] = None,
         eval_every_n_steps: int = 0,
         train_config: Optional[Dict[str, Any]] = None,
+        model_config: Optional[Dict[str, Any]] = None,
+        use_ema: bool = False,
+        ema_decay: float = 0.999,
     ) -> None:
         self.model: nn.Module = model
         self.train_loader: DataLoader = train_loader
@@ -77,6 +137,7 @@ class PCVRHyFormerRankingTrainer:
 
         # Dual optimizer: Adagrad for sparse Embeddings, AdamW for dense params.
         self.sparse_optimizer: Optional[torch.optim.Optimizer]
+        sparse_params: list[nn.Parameter] = []
         if hasattr(model, 'get_sparse_params'):
             sparse_params = model.get_sparse_params()
             dense_params = model.get_dense_params()
@@ -111,11 +172,16 @@ class PCVRHyFormerRankingTrainer:
         self.ckpt_params: Dict[str, Any] = ckpt_params or {}
         self.eval_every_n_steps: int = eval_every_n_steps
         self.train_config: Optional[Dict[str, Any]] = train_config
+        self.model_config: Optional[Dict[str, Any]] = model_config
+        self.ema: Optional[DenseOnlyEMA] = (
+            DenseOnlyEMA(model, sparse_params, ema_decay) if use_ema else None
+        )
 
         logging.info(f"PCVRHyFormerRankingTrainer loss_type={loss_type}, "
                      f"pos_weight={pos_weight}, "
                      f"focal_alpha={focal_alpha}, focal_gamma={focal_gamma}, "
-                     f"reinit_sparse_after_epoch={reinit_sparse_after_epoch}")
+                     f"reinit_sparse_after_epoch={reinit_sparse_after_epoch}, "
+                     f"use_ema={use_ema}, ema_decay={ema_decay}")
 
     def _build_step_dir_name(self, global_step: int, is_best: bool = False) -> str:
         """Build a checkpoint sub-directory name such as
@@ -167,7 +233,6 @@ class PCVRHyFormerRankingTrainer:
             item_freq_copied = True
 
         if self.train_config:
-            import json
             cfg_to_dump = self.train_config
             if ns_groups_copied or item_freq_copied:
                 # Override the stored path to a filename relative to ckpt_dir;
@@ -183,6 +248,51 @@ class PCVRHyFormerRankingTrainer:
                     self.item_freq_path)
             with open(os.path.join(ckpt_dir, 'train_config.json'), 'w') as f:
                 json.dump(cfg_to_dump, f, indent=2)
+        if self.model_config:
+            with open(os.path.join(ckpt_dir, 'model_config.json'), 'w') as f:
+                json.dump(self.model_config, f, indent=2)
+
+    def _build_checkpoint_artifact(self) -> Dict[str, Any]:
+        """Pack model weights and required inference metadata into one file."""
+        artifact: Dict[str, Any] = {
+            '__format__': 'pcvr_hyformer_checkpoint_v1',
+            'state_dict': self.model.state_dict(),
+            'train_config': self.train_config or {},
+            'model_config': self.model_config or {},
+        }
+        if self.item_freq_path and os.path.exists(self.item_freq_path):
+            freq = np.load(self.item_freq_path)
+            artifact['item_freq_item_ids'] = torch.as_tensor(
+                freq['item_ids'].astype(np.int64))
+            artifact['item_freq_buckets'] = torch.as_tensor(
+                freq['buckets'].astype(np.int64))
+        return artifact
+
+    def _save_model_artifact(self, path: str) -> None:
+        """Save a self-contained checkpoint artifact to ``path``."""
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        torch.save(self._build_checkpoint_artifact(), path)
+
+    def _validate_checkpoint_bundle(self, ckpt_dir: str) -> None:
+        """Fail fast when a checkpoint directory is not self-contained."""
+        required = ['model.pt']
+        if self.train_config:
+            required.append('train_config.json')
+        if self.model_config:
+            required.append('model_config.json')
+        if self.schema_path:
+            required.append('schema.json')
+        if self.item_freq_path:
+            required.append(os.path.basename(self.item_freq_path))
+
+        missing = [
+            name for name in required
+            if not os.path.exists(os.path.join(ckpt_dir, name))
+        ]
+        if missing:
+            raise RuntimeError(
+                f"Checkpoint bundle incomplete at {ckpt_dir}: missing {missing}"
+            )
 
     def _save_step_checkpoint(
         self,
@@ -209,9 +319,12 @@ class PCVRHyFormerRankingTrainer:
             dir_name += f".epoch={epoch}"
         ckpt_dir = os.path.join(self.save_dir, dir_name)
         os.makedirs(ckpt_dir, exist_ok=True)
-        if not skip_model_file:
-            torch.save(self.model.state_dict(), os.path.join(ckpt_dir, "model.pt"))
+        # Always write our own artifact. EarlyStopping may have just written a
+        # bare state_dict; overwrite it so published checkpoints remain
+        # self-contained even if the platform only exposes model.pt.
+        self._save_model_artifact(os.path.join(ckpt_dir, "model.pt"))
         self._write_sidecar_files(ckpt_dir)
+        self._validate_checkpoint_bundle(ckpt_dir)
         logging.info(f"Saved checkpoint to {ckpt_dir}/model.pt")
         return ckpt_dir
 
@@ -307,6 +420,18 @@ class PCVRHyFormerRankingTrainer:
             self._save_step_checkpoint(
                 total_step, is_best=True, skip_model_file=True)
 
+    @contextmanager
+    def _ema_weights(self):
+        """Temporarily apply EMA weights for validation/checkpoint writing."""
+        if self.ema is None:
+            yield
+            return
+        self.ema.apply_shadow()
+        try:
+            yield
+        finally:
+            self.ema.restore()
+
     def train(self) -> None:
         """Main training loop: iterates over epochs, performs step-level and
         epoch-level validation, triggers EarlyStopping and the periodic sparse
@@ -334,17 +459,19 @@ class PCVRHyFormerRankingTrainer:
                 # Step-level validation (only when eval_every_n_steps > 0).
                 if self.eval_every_n_steps > 0 and total_step % self.eval_every_n_steps == 0:
                     logging.info(f"Evaluating at step {total_step}")
-                    val_auc, val_logloss = self.evaluate(epoch=epoch)
+                    with self._ema_weights():
+                        val_auc, val_logloss = self.evaluate(epoch=epoch)
+
+                        logging.info(f"Step {total_step} Validation | AUC: {val_auc}, LogLoss: {val_logloss}")
+
+                        if self.writer:
+                            self.writer.add_scalar('AUC/valid', val_auc, total_step)
+                            self.writer.add_scalar('LogLoss/valid', val_logloss, total_step)
+
+                        self._handle_validation_result(total_step, val_auc, val_logloss)
+
                     self.model.train()
                     torch.cuda.empty_cache()
-
-                    logging.info(f"Step {total_step} Validation | AUC: {val_auc}, LogLoss: {val_logloss}")
-
-                    if self.writer:
-                        self.writer.add_scalar('AUC/valid', val_auc, total_step)
-                        self.writer.add_scalar('LogLoss/valid', val_logloss, total_step)
-
-                    self._handle_validation_result(total_step, val_auc, val_logloss)
 
                     if self.early_stopping.early_stop:
                         logging.info(f"Early stopping at step {total_step}")
@@ -352,19 +479,21 @@ class PCVRHyFormerRankingTrainer:
 
             logging.info(f"Epoch {epoch}, Average Loss: {loss_sum / len(self.train_loader)}")
 
-            val_auc, val_logloss = self.evaluate(epoch=epoch)
+            with self._ema_weights():
+                val_auc, val_logloss = self.evaluate(epoch=epoch)
+
+                logging.info(f"Epoch {epoch} Validation | AUC: {val_auc}, LogLoss: {val_logloss}")
+
+                if self.writer:
+                    self.writer.add_scalar('AUC/valid', val_auc, total_step)
+                    self.writer.add_scalar('LogLoss/valid', val_logloss, total_step)
+
+                self._handle_validation_result(total_step, val_auc, val_logloss)
+                self._save_step_checkpoint(
+                    total_step, is_best=False, epoch=epoch)
+
             self.model.train()
             torch.cuda.empty_cache()
-
-            logging.info(f"Epoch {epoch} Validation | AUC: {val_auc}, LogLoss: {val_logloss}")
-
-            if self.writer:
-                self.writer.add_scalar('AUC/valid', val_auc, total_step)
-                self.writer.add_scalar('LogLoss/valid', val_logloss, total_step)
-
-            self._handle_validation_result(total_step, val_auc, val_logloss)
-            self._save_step_checkpoint(
-                total_step, is_best=False, epoch=epoch)
 
             if self.early_stopping.early_stop:
                 logging.info(f"Early stopping at epoch {epoch}")
@@ -483,6 +612,8 @@ class PCVRHyFormerRankingTrainer:
         self.dense_optimizer.step()
         if self.sparse_optimizer is not None:
             self.sparse_optimizer.step()
+        if self.ema is not None:
+            self.ema.update()
 
         return loss.item()
 

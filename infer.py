@@ -22,6 +22,7 @@ import json
 import logging
 from typing import Any, Dict, List, Optional, Tuple
 
+import numpy as np
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
@@ -45,12 +46,13 @@ logging.basicConfig(
 )
 
 
-# Fallback values used only when ``train_config.json`` is missing from the
-# ckpt directory.
+# Fallback values used only when checkpoint config sidecars are missing from
+# the ckpt directory.
 #
-# These MUST match the argparse defaults in ``train.py``; otherwise once the
-# fallback path is actually taken the built model will shape-mismatch the
-# saved state_dict.
+# These MUST match the current online-best training configuration. The
+# evaluation platform normally provides ``train_config.json``/``model_config``
+# sidecars from the selected checkpoint; this fallback is only a last-resort
+# guard for legacy or sidecar-stripped checkpoints.
 #
 # Special note on ``num_time_buckets``: this value is strictly determined by
 # ``dataset.BUCKET_BOUNDARIES`` and is NOT an independent hyperparameter.
@@ -59,7 +61,7 @@ logging.basicConfig(
 _FALLBACK_MODEL_CFG = {
     'd_model': 64,
     'emb_dim': 64,
-    'num_queries': 1,
+    'num_queries': 2,
     'num_hyformer_blocks': 2,
     'num_heads': 4,
     'seq_encoder_type': 'transformer',
@@ -69,18 +71,28 @@ _FALLBACK_MODEL_CFG = {
     'seq_causal': False,
     'action_num': 1,
     'num_time_buckets': NUM_TIME_BUCKETS,
-    'num_current_time_buckets': 0,
-    'num_current_day_buckets': 0,
-    'old_summary_num_buckets': 0,
+    'num_current_time_buckets': NUM_CURRENT_TIME_BUCKETS,
+    'num_current_day_buckets': NUM_CURRENT_DAY_BUCKETS,
+    'old_summary_num_buckets': NUM_OLD_SUMMARY_BUCKETS,
     'rank_mixer_mode': 'full',
     'use_rope': False,
     'rope_base': 10000.0,
-    'emb_skip_threshold': 0,
+    'emb_skip_threshold': 1000000,
     'seq_id_threshold': 10000,
     'ns_tokenizer_type': 'rankmixer',
-    'user_ns_tokens': 0,
-    'item_ns_tokens': 0,
-    'use_simple_dense_norm': False,
+    'user_ns_tokens': 5,
+    'item_ns_tokens': 2,
+    'use_simple_dense_norm': True,
+}
+
+_FALLBACK_TRAIN_CFG = {
+    'seq_max_lens': 'seq_a:256,seq_b:256,seq_c:512,seq_d:512',
+    'batch_size': 256,
+    'num_workers': 8,
+    'old_summary_max_events': 128,
+    'use_item_freq_bucket': True,
+    'item_freq_bucket_path': 'item_freq_buckets.npz',
+    'ns_groups_json': '',
 }
 
 _FALLBACK_SEQ_MAX_LENS = 'seq_a:256,seq_b:256,seq_c:512,seq_d:512'
@@ -151,9 +163,26 @@ def load_train_config(model_dir: str) -> Dict[str, Any]:
     return {}
 
 
-def resolve_model_cfg(train_config: Dict[str, Any]) -> Dict[str, Any]:
-    """Extract model hyperparameters from ``train_config``; missing keys fall
-    back to ``_FALLBACK_MODEL_CFG``.
+def load_model_config(model_dir: str) -> Dict[str, Any]:
+    """Load exact model construction config written next to ``model.pt``."""
+    model_config_path = os.path.join(model_dir, 'model_config.json')
+    if os.path.exists(model_config_path):
+        with open(model_config_path, 'r') as f:
+            cfg = json.load(f)
+        logging.info(f"Loaded model_config from {model_config_path}")
+        return cfg
+    logging.warning(
+        f"model_config.json not found in {model_dir}, "
+        "falling back to train_config/default model config.")
+    return {}
+
+
+def resolve_model_cfg(
+    train_config: Dict[str, Any],
+    model_config: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Extract model hyperparameters from exact model_config first, then
+    train_config, then ``_FALLBACK_MODEL_CFG``.
 
     Special handling for ``num_time_buckets``: it is not exposed on the CLI
     as an independent hyperparameter; the bucket count is uniquely determined
@@ -166,7 +195,11 @@ def resolve_model_cfg(train_config: Dict[str, Any]) -> Dict[str, Any]:
       3) neither is present -> fall back to ``_FALLBACK_MODEL_CFG[...]``.
     """
     cfg: Dict[str, Any] = {}
+    model_config = model_config or {}
     for key in _MODEL_CFG_KEYS:
+        if key in model_config:
+            cfg[key] = model_config[key]
+            continue
         if key == 'num_time_buckets':
             if 'num_time_buckets' in train_config:
                 cfg[key] = train_config['num_time_buckets']
@@ -326,11 +359,13 @@ def load_model_state_strict(
     model: nn.Module,
     ckpt_path: str,
     device: str,
+    state_dict: Optional[Dict[str, torch.Tensor]] = None,
 ) -> None:
     """Strictly load ``state_dict``; any missing/unexpected key fails fast
     with a diagnostic message.
     """
-    state_dict = torch.load(ckpt_path, map_location=device)
+    if state_dict is None:
+        state_dict, _, _, _, _ = load_checkpoint_artifact(ckpt_path, device)
     try:
         model.load_state_dict(state_dict, strict=True)
     except RuntimeError as e:
@@ -353,6 +388,39 @@ def get_ckpt_path() -> Optional[str]:
         if item.endswith(".pt"):
             return os.path.join(ckpt_path, item)
     return None
+
+
+def load_checkpoint_artifact(
+    ckpt_path: str,
+    device: str,
+) -> Tuple[
+    Dict[str, torch.Tensor],
+    Dict[str, Any],
+    Dict[str, Any],
+    Optional["np.ndarray"],
+    Optional["np.ndarray"],
+]:
+    """Load both legacy state_dict checkpoints and v1 self-contained bundles."""
+    obj = torch.load(ckpt_path, map_location=device)
+    if isinstance(obj, dict) and obj.get('__format__') == 'pcvr_hyformer_checkpoint_v1':
+        state_dict = obj['state_dict']
+        train_config = obj.get('train_config') or {}
+        model_config = obj.get('model_config') or {}
+        item_freq_item_ids = obj.get('item_freq_item_ids')
+        item_freq_buckets = obj.get('item_freq_buckets')
+        if isinstance(item_freq_item_ids, torch.Tensor):
+            item_freq_item_ids = item_freq_item_ids.cpu().numpy().astype(np.int64)
+        if isinstance(item_freq_buckets, torch.Tensor):
+            item_freq_buckets = item_freq_buckets.cpu().numpy().astype(np.int64)
+        logging.info("Loaded self-contained checkpoint artifact from model.pt")
+        return (
+            state_dict,
+            train_config,
+            model_config,
+            item_freq_item_ids,
+            item_freq_buckets,
+        )
+    return obj, {}, {}, None, None
 
 
 def _batch_to_model_input(
@@ -439,34 +507,78 @@ def main() -> None:
         schema_path = os.path.join(data_dir, 'schema.json')
     logging.info(f"Using schema: {schema_path}")
 
-    # ---- Load train_config.json (single source of truth for all hyperparams) ----
+    ckpt_path = get_ckpt_path()
+    if ckpt_path is None:
+        raise FileNotFoundError(
+            f"No *.pt file found under MODEL_OUTPUT_PATH={model_dir!r}. "
+            f"The directory contains: {os.listdir(model_dir) if model_dir and os.path.isdir(model_dir) else 'N/A'}."
+        )
+    logging.info(f"Loading checkpoint metadata from {ckpt_path}")
+    (
+        state_dict,
+        bundled_train_config,
+        bundled_model_config,
+        bundled_item_freq_item_ids,
+        bundled_item_freq_buckets,
+    ) = load_checkpoint_artifact(ckpt_path, device)
+
+    # ---- Load checkpoint configs. model_config is the exact model-building
+    #      sidecar; train_config carries data/runtime settings. When either is
+    #      missing, fall back to the current online-best defaults. ----
     train_config = load_train_config(model_dir)
+    model_config = load_model_config(model_dir)
+    runtime_config = dict(_FALLBACK_TRAIN_CFG)
+    runtime_config.update(bundled_train_config)
+    runtime_config.update(train_config)
+    merged_model_config = dict(bundled_model_config)
+    merged_model_config.update(model_config)
 
     # ---- Parse seq_max_lens ----
-    sml_str = train_config.get('seq_max_lens', _FALLBACK_SEQ_MAX_LENS)
+    sml_str = runtime_config.get('seq_max_lens', _FALLBACK_SEQ_MAX_LENS)
     seq_max_lens = _parse_seq_max_lens(sml_str)
     logging.info(f"seq_max_lens: {seq_max_lens}")
 
     # ---- Data loading: reuse batch_size / num_workers from training config ----
-    batch_size = int(train_config.get('batch_size', _FALLBACK_BATCH_SIZE))
-    num_workers = int(train_config.get('num_workers', _FALLBACK_NUM_WORKERS))
+    batch_size = int(runtime_config.get('batch_size', _FALLBACK_BATCH_SIZE))
+    num_workers = int(runtime_config.get('num_workers', _FALLBACK_NUM_WORKERS))
 
     item_freq_item_ids = None
     item_freq_buckets = None
-    if train_config.get('use_item_freq_bucket', False):
-        item_freq_path = train_config.get(
+    if runtime_config.get('use_item_freq_bucket', False):
+        item_freq_path = runtime_config.get(
             'item_freq_bucket_path') or 'item_freq_buckets.npz'
-        local_candidate = os.path.join(model_dir, os.path.basename(item_freq_path))
-        if os.path.exists(local_candidate):
-            item_freq_path = local_candidate
-        elif not os.path.exists(item_freq_path):
+        item_freq_name = os.path.basename(item_freq_path)
+        candidate_paths = [
+            os.path.join(model_dir, item_freq_name),
+            os.path.join(os.path.dirname(model_dir), item_freq_name),
+        ]
+        if os.path.isabs(item_freq_path):
+            candidate_paths.append(item_freq_path)
+        else:
+            candidate_paths.append(item_freq_path)
+
+        resolved_item_freq_path = None
+        for candidate in candidate_paths:
+            if candidate and os.path.exists(candidate):
+                resolved_item_freq_path = candidate
+                break
+
+        if resolved_item_freq_path is None and bundled_item_freq_item_ids is not None:
+            item_freq_item_ids = bundled_item_freq_item_ids
+            item_freq_buckets = bundled_item_freq_buckets
+            logging.info(
+                f"Loaded item frequency buckets from model.pt artifact: "
+                f"{len(item_freq_item_ids)} items")
+        elif resolved_item_freq_path is None:
             raise FileNotFoundError(
                 "use_item_freq_bucket=True but item frequency sidecar not found: "
-                f"{local_candidate} or {item_freq_path}")
-        item_freq_item_ids, item_freq_buckets = load_item_freq_buckets(item_freq_path)
-        logging.info(
-            f"Loaded item frequency buckets: {len(item_freq_item_ids)} items "
-            f"from {item_freq_path}")
+                + " or ".join(candidate_paths))
+        else:
+            item_freq_path = resolved_item_freq_path
+            item_freq_item_ids, item_freq_buckets = load_item_freq_buckets(item_freq_path)
+            logging.info(
+                f"Loaded item frequency buckets: {len(item_freq_item_ids)} items "
+                f"from {item_freq_path}")
 
     test_dataset = PCVRParquetDataset(
         parquet_path=data_dir,
@@ -476,7 +588,7 @@ def main() -> None:
         shuffle=False,
         buffer_batches=0,
         is_training=False,
-        old_summary_max_events=int(train_config.get('old_summary_max_events', 0)),
+        old_summary_max_events=int(runtime_config.get('old_summary_max_events', 0)),
         item_freq_item_ids=item_freq_item_ids,
         item_freq_buckets=item_freq_buckets,
     )
@@ -484,14 +596,14 @@ def main() -> None:
     logging.info(f"Total test samples: {total_test_samples}")
 
     # ---- Build model: every structural hyperparameter is resolved from train_config ----
-    model_cfg = resolve_model_cfg(train_config)
+    model_cfg = resolve_model_cfg(runtime_config, merged_model_config)
 
     # ns_groups_json also comes from training config (e.g. run.sh may have
     # passed an empty string to disable it). When trainer.py has copied the
     # JSON into the ckpt dir, train_config records just the basename, so try
     # resolving against ``model_dir`` first before honoring the raw (possibly
     # absolute) path as a fallback.
-    ns_groups_json = train_config.get('ns_groups_json', None)
+    ns_groups_json = runtime_config.get('ns_groups_json', None)
     if ns_groups_json:
         local_candidate = os.path.join(model_dir, os.path.basename(ns_groups_json))
         if os.path.exists(local_candidate):
@@ -505,18 +617,8 @@ def main() -> None:
     )
 
     # ---- Strictly load weights ----
-    ckpt_path = get_ckpt_path()
-    if ckpt_path is None:
-        raise FileNotFoundError(
-            f"No *.pt file found under MODEL_OUTPUT_PATH={model_dir!r}. "
-            f"The directory contains: {os.listdir(model_dir) if model_dir and os.path.isdir(model_dir) else 'N/A'}. "
-            "This typically means the training job wrote only the sidecar "
-            "files (schema.json / train_config.json) for this step but did "
-            "not persist model.pt — a symptom of a race between "
-            "_remove_old_best_dirs and EarlyStopping.save_checkpoint."
-        )
     logging.info(f"Loading checkpoint from {ckpt_path}")
-    load_model_state_strict(model, ckpt_path, device)
+    load_model_state_strict(model, ckpt_path, device, state_dict=state_dict)
     model.eval()
     logging.info("Model loaded successfully")
 

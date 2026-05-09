@@ -32,6 +32,32 @@ from model import PCVRHyFormer
 from trainer import PCVRHyFormerRankingTrainer
 
 SIMPLE_DENSE_NORM_FIDS = [62, 63, 64, 65, 66]
+MODEL_CONFIG_KEYS = [
+    'd_model',
+    'emb_dim',
+    'num_queries',
+    'num_hyformer_blocks',
+    'num_heads',
+    'seq_encoder_type',
+    'hidden_mult',
+    'dropout_rate',
+    'seq_top_k',
+    'seq_causal',
+    'action_num',
+    'num_time_buckets',
+    'num_current_time_buckets',
+    'num_current_day_buckets',
+    'old_summary_num_buckets',
+    'rank_mixer_mode',
+    'use_rope',
+    'rope_base',
+    'emb_skip_threshold',
+    'seq_id_threshold',
+    'ns_tokenizer_type',
+    'user_ns_tokens',
+    'item_ns_tokens',
+    'use_simple_dense_norm',
+]
 
 
 def build_feature_specs(
@@ -207,6 +233,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--focal_gamma', type=float, default=2.0,
                         help='Focal Loss focusing parameter gamma '
                              '(effective only when --loss_type=focal)')
+
+    # EMA.
+    parser.add_argument('--use_ema', action='store_true', default=True,
+                        help='Enable dense-only EMA for validation/checkpoint saving '
+                             '(default on)')
+    parser.add_argument('--no_ema',
+                        dest='use_ema', action='store_false',
+                        help='Disable dense-only EMA')
+    parser.add_argument('--ema_decay', type=float, default=0.999,
+                        help='Decay for dense-only EMA')
 
     # Sparse optimizer.
     parser.add_argument('--sparse_lr', type=float, default=0.05,
@@ -408,6 +444,7 @@ def main() -> None:
     }
 
     model = PCVRHyFormer(**model_args).to(args.device)
+    model_config = {key: model_args[key] for key in MODEL_CONFIG_KEYS}
 
     # Log model sizing info.
     num_sequences = len(pcvr_dataset.seq_domains)
@@ -456,6 +493,9 @@ def main() -> None:
         item_freq_path=args.item_freq_bucket_path if args.use_item_freq_bucket else None,
         eval_every_n_steps=args.eval_every_n_steps,
         train_config=vars(args),
+        model_config=model_config,
+        use_ema=args.use_ema,
+        ema_decay=args.ema_decay,
     )
 
     trainer.train()
