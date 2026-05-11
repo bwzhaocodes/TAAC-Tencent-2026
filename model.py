@@ -553,6 +553,115 @@ class MultiSeqQueryGenerator(nn.Module):
         return q_tokens_list
 
 
+class DINAttention(nn.Module):
+    """Item-target DIN attention over one sequence domain."""
+
+    def __init__(
+        self,
+        d_model: int,
+        hidden_mult: int = 4,
+        dropout: float = 0.0,
+    ) -> None:
+        super().__init__()
+        hidden_dim = d_model * hidden_mult
+        self.score_mlp = nn.Sequential(
+            nn.Linear(4 * d_model, hidden_dim),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, 1),
+        )
+        self.out_norm = nn.LayerNorm(d_model)
+
+    def forward(
+        self,
+        target: torch.Tensor,
+        hist_tokens: torch.Tensor,
+        padding_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return item-conditioned interest for one history sequence.
+
+        Args:
+            target: (B, D), current item target representation.
+            hist_tokens: (B, L, D), sequence tokens.
+            padding_mask: (B, L), True indicates padding positions.
+        """
+        target_expanded = target.unsqueeze(1).expand(-1, hist_tokens.shape[1], -1)
+        din_features = torch.cat(
+            [
+                hist_tokens,
+                target_expanded,
+                hist_tokens - target_expanded,
+                hist_tokens * target_expanded,
+            ],
+            dim=-1,
+        )
+        scores = self.score_mlp(din_features).squeeze(-1)
+        scores = scores.masked_fill(padding_mask, -1e4)
+        weights = torch.softmax(scores, dim=1)
+        valid = (~padding_mask).to(dtype=weights.dtype)
+        weights = weights * valid
+        weights = weights / weights.sum(dim=1, keepdim=True).clamp(min=1e-6)
+        interest = (hist_tokens * weights.unsqueeze(-1)).sum(dim=1)
+        return self.out_norm(interest)
+
+
+class ItemTargetDINExtractor(nn.Module):
+    """Generate Q-like tokens with item-target DIN for each sequence domain."""
+
+    def __init__(
+        self,
+        d_model: int,
+        num_queries: int,
+        num_sequences: int,
+        hidden_mult: int = 4,
+        dropout: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.num_queries = num_queries
+        self.num_sequences = num_sequences
+
+        self.attentions = nn.ModuleList([
+            DINAttention(d_model, hidden_mult, dropout)
+            for _ in range(num_sequences)
+        ])
+
+        global_dim = 2 * d_model
+        self.query_ffns_per_seq = nn.ModuleList([
+            nn.ModuleList([
+                nn.Sequential(
+                    nn.LayerNorm(global_dim),
+                    nn.Linear(global_dim, d_model * hidden_mult),
+                    nn.SiLU(),
+                    nn.Dropout(dropout),
+                    nn.Linear(d_model * hidden_mult, d_model),
+                    nn.LayerNorm(d_model),
+                )
+                for _ in range(num_queries)
+            ])
+            for _ in range(num_sequences)
+        ])
+
+    def forward(
+        self,
+        item_target: torch.Tensor,
+        seq_tokens_list: list,
+        seq_padding_masks: list,
+    ) -> list:
+        q_tokens_list = []
+        for i in range(self.num_sequences):
+            interest = self.attentions[i](
+                item_target,
+                seq_tokens_list[i],
+                seq_padding_masks[i],
+            )
+            din_context = torch.cat([interest, item_target], dim=-1)
+            queries = [ffn(din_context) for ffn in self.query_ffns_per_seq[i]]
+            q_tokens_list.append(torch.stack(queries, dim=1))
+        return q_tokens_list
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Sequence Encoders
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1289,6 +1398,7 @@ class PCVRHyFormer(nn.Module):
         user_ns_tokens: int = 0,
         item_ns_tokens: int = 0,
         use_simple_dense_norm: bool = False,
+        use_din_sequence_extractor: bool = False,
         simple_dense_norm_offsets: Optional[List[int]] = None,
         simple_dense_norm_lengths: Optional[List[int]] = None,
     ) -> None:
@@ -1310,6 +1420,7 @@ class PCVRHyFormer(nn.Module):
         self.seq_id_threshold = seq_id_threshold
         self.ns_tokenizer_type = ns_tokenizer_type
         self.use_simple_dense_norm = use_simple_dense_norm
+        self.use_din_sequence_extractor = use_din_sequence_extractor
 
         # ================== NS Tokens Construction ==================
 
@@ -1458,33 +1569,73 @@ class PCVRHyFormer(nn.Module):
             self.current_day_embedding = nn.Embedding(
                 num_current_day_buckets, d_model, padding_idx=0)
 
-        # ================== HyFormer Components ==================
-        # MultiSeqQueryGenerator
-        self.query_generator = MultiSeqQueryGenerator(
-            d_model=d_model,
-            num_ns=self.num_ns,
-            num_queries=num_queries,
-            num_sequences=self.num_sequences,
-            hidden_mult=hidden_mult,
-        )
-
-        # MultiSeqHyFormerBlock stack
-        self.blocks = nn.ModuleList([
-            MultiSeqHyFormerBlock(
+        # ================== HyFormer / DIN Components ==================
+        if self.use_din_sequence_extractor:
+            self.din_extractor = ItemTargetDINExtractor(
                 d_model=d_model,
-                num_heads=num_heads,
                 num_queries=num_queries,
-                num_ns=self.num_ns,
                 num_sequences=self.num_sequences,
-                seq_encoder_type=seq_encoder_type,
                 hidden_mult=hidden_mult,
                 dropout=dropout_rate,
-                top_k=seq_top_k,
-                causal=seq_causal,
-                rank_mixer_mode=rank_mixer_mode,
             )
-            for _ in range(num_hyformer_blocks)
-        ])
+            self.din_seq_encoder_layers = nn.ModuleList([
+                nn.ModuleList([
+                    create_sequence_encoder(
+                        encoder_type=seq_encoder_type,
+                        d_model=d_model,
+                        num_heads=num_heads,
+                        hidden_mult=hidden_mult,
+                        dropout=dropout_rate,
+                        top_k=seq_top_k,
+                        causal=seq_causal,
+                    )
+                    for _ in range(self.num_sequences)
+                ])
+                for _ in range(num_hyformer_blocks)
+            ])
+            n_total = num_queries * self.num_sequences + self.num_ns
+            self.din_mixers = nn.ModuleList([
+                RankMixerBlock(
+                    d_model=d_model,
+                    n_total=n_total,
+                    hidden_mult=hidden_mult,
+                    dropout=dropout_rate,
+                    mode=rank_mixer_mode,
+                )
+                for _ in range(num_hyformer_blocks)
+            ])
+            self.query_generator = None
+            self.blocks = nn.ModuleList()
+        else:
+            # MultiSeqQueryGenerator
+            self.query_generator = MultiSeqQueryGenerator(
+                d_model=d_model,
+                num_ns=self.num_ns,
+                num_queries=num_queries,
+                num_sequences=self.num_sequences,
+                hidden_mult=hidden_mult,
+            )
+
+            # MultiSeqHyFormerBlock stack
+            self.blocks = nn.ModuleList([
+                MultiSeqHyFormerBlock(
+                    d_model=d_model,
+                    num_heads=num_heads,
+                    num_queries=num_queries,
+                    num_ns=self.num_ns,
+                    num_sequences=self.num_sequences,
+                    seq_encoder_type=seq_encoder_type,
+                    hidden_mult=hidden_mult,
+                    dropout=dropout_rate,
+                    top_k=seq_top_k,
+                    causal=seq_causal,
+                    rank_mixer_mode=rank_mixer_mode,
+                )
+                for _ in range(num_hyformer_blocks)
+            ])
+            self.din_extractor = None
+            self.din_seq_encoder_layers = nn.ModuleList()
+            self.din_mixers = nn.ModuleList()
 
         # ================== RoPE ==================
         if use_rope:
@@ -1799,6 +1950,74 @@ class PCVRHyFormer(nn.Module):
 
         return output
 
+    def _run_din_sequence_extractor(
+        self,
+        item_target: torch.Tensor,
+        ns_tokens: torch.Tensor,
+        seq_tokens_list: list,
+        seq_masks_list: list,
+        apply_dropout: bool = True,
+    ) -> torch.Tensor:
+        """Run item-target DIN, then fuse Q-like tokens and NS tokens."""
+        if apply_dropout:
+            item_target = self.emb_dropout(item_target)
+            ns_tokens = self.emb_dropout(ns_tokens)
+            seq_tokens_list = [self.emb_dropout(s) for s in seq_tokens_list]
+
+        curr_seqs = seq_tokens_list
+        curr_masks = seq_masks_list
+        for encoder_layer in self.din_seq_encoder_layers:
+            next_seqs = []
+            next_masks = []
+            rope_cos_list = None
+            rope_sin_list = None
+            if self.rotary_emb is not None:
+                rope_cos_list = []
+                rope_sin_list = []
+                device = curr_seqs[0].device
+                for seq_i in curr_seqs:
+                    seq_len = seq_i.shape[1]
+                    cos, sin = self.rotary_emb(seq_len, device)
+                    rope_cos_list.append(cos)
+                    rope_sin_list.append(sin)
+
+            for i, encoder in enumerate(encoder_layer):
+                rc = rope_cos_list[i] if rope_cos_list is not None else None
+                rs = rope_sin_list[i] if rope_sin_list is not None else None
+                next_seq_i, mask_i = encoder(
+                    curr_seqs[i],
+                    curr_masks[i],
+                    rope_cos=rc,
+                    rope_sin=rs,
+                )
+                next_seqs.append(next_seq_i)
+                next_masks.append(mask_i)
+            curr_seqs = next_seqs
+            curr_masks = next_masks
+
+        curr_qs = self.din_extractor(item_target, curr_seqs, curr_masks)
+        if apply_dropout:
+            curr_qs = [self.emb_dropout(q) for q in curr_qs]
+        curr_ns = ns_tokens
+
+        for mixer in self.din_mixers:
+            combined = torch.cat(curr_qs + [curr_ns], dim=1)
+            boosted = mixer(combined)
+
+            next_qs = []
+            offset = 0
+            for _ in range(self.num_sequences):
+                next_qs.append(boosted[:, offset:offset + self.num_queries, :])
+                offset += self.num_queries
+            curr_qs = next_qs
+            curr_ns = boosted[:, offset:, :]
+
+        B = curr_qs[0].shape[0]
+        all_q = torch.cat(curr_qs, dim=1)
+        output = all_q.view(B, -1)
+        output = self.output_proj(output)
+        return output
+
     def forward(self, inputs: ModelInput) -> torch.Tensor:
         """Runs the forward pass of the PCVRHyFormer model."""
         # 1. NS tokens: grouped projection
@@ -1836,14 +2055,22 @@ class PCVRHyFormer(nn.Module):
             seq_tokens_list.append(tokens)
             seq_masks_list.append(mask)
 
-        # 3. Generate independent Q tokens per sequence via MultiSeqQueryGenerator
-        q_tokens_list = self.query_generator(ns_tokens, seq_tokens_list, seq_masks_list)
+        if self.use_din_sequence_extractor:
+            item_target = item_ns.mean(dim=1)
+            output = self._run_din_sequence_extractor(
+                item_target, ns_tokens, seq_tokens_list, seq_masks_list,
+                apply_dropout=self.training,
+            )
+        else:
+            # 3. Generate independent Q tokens per sequence via MultiSeqQueryGenerator
+            q_tokens_list = self.query_generator(
+                ns_tokens, seq_tokens_list, seq_masks_list)
 
-        # 4. Dropout + MultiSeqHyFormerBlock stack + output projection
-        output = self._run_multi_seq_blocks(
-            q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
-            apply_dropout=self.training
-        )
+            # 4. Dropout + MultiSeqHyFormerBlock stack + output projection
+            output = self._run_multi_seq_blocks(
+                q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
+                apply_dropout=self.training
+            )
 
         # 5. Classifier
         logits = self.clsfier(output)  # (B, action_num)
@@ -1885,12 +2112,20 @@ class PCVRHyFormer(nn.Module):
             seq_tokens_list.append(tokens)
             seq_masks_list.append(mask)
 
-        q_tokens_list = self.query_generator(ns_tokens, seq_tokens_list, seq_masks_list)
+        if self.use_din_sequence_extractor:
+            item_target = item_ns.mean(dim=1)
+            output = self._run_din_sequence_extractor(
+                item_target, ns_tokens, seq_tokens_list, seq_masks_list,
+                apply_dropout=False,
+            )
+        else:
+            q_tokens_list = self.query_generator(
+                ns_tokens, seq_tokens_list, seq_masks_list)
 
-        output = self._run_multi_seq_blocks(
-            q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
-            apply_dropout=False
-        )
+            output = self._run_multi_seq_blocks(
+                q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
+                apply_dropout=False
+            )
 
         logits = self.clsfier(output)
         return logits, output

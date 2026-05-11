@@ -83,6 +83,7 @@ _FALLBACK_MODEL_CFG = {
     'user_ns_tokens': 5,
     'item_ns_tokens': 2,
     'use_simple_dense_norm': True,
+    'use_din_sequence_extractor': False,
 }
 
 _FALLBACK_TRAIN_CFG = {

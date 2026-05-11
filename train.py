@@ -57,6 +57,7 @@ MODEL_CONFIG_KEYS = [
     'user_ns_tokens',
     'item_ns_tokens',
     'use_simple_dense_norm',
+    'use_din_sequence_extractor',
 ]
 
 
@@ -175,6 +176,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--dropout_rate', type=float, default=0.01,
                         help='Dropout rate for the backbone '
                              '(seq id-embedding dropout is twice this value)')
+    parser.add_argument('--use_din_sequence_extractor',
+                        action='store_true', default=True,
+                        help='Replace sequence encoder + cross attention with '
+                             'item-target DIN sequence extraction (default on)')
+    parser.add_argument('--no_din_sequence_extractor',
+                        dest='use_din_sequence_extractor',
+                        action='store_false',
+                        help='Disable item-target DIN sequence extraction')
     parser.add_argument('--seq_top_k', type=int, default=50,
                         help='Number of most-recent tokens kept by LongerEncoder '
                              '(only effective when --seq_encoder_type=longer)')
@@ -439,6 +448,7 @@ def main() -> None:
         "user_ns_tokens": args.user_ns_tokens,
         "item_ns_tokens": args.item_ns_tokens,
         "use_simple_dense_norm": args.use_simple_dense_norm,
+        "use_din_sequence_extractor": args.use_din_sequence_extractor,
         "simple_dense_norm_offsets": simple_dense_norm_offsets,
         "simple_dense_norm_lengths": simple_dense_norm_lengths,
     }
