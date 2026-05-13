@@ -228,7 +228,7 @@ def parse_args() -> argparse.Namespace:
                         help='RoPE base frequency (default 10000)')
 
     # Loss function.
-    parser.add_argument('--loss_type', type=str, default='weighted_bce',
+    parser.add_argument('--loss_type', type=str, default='focal',
                         choices=['bce', 'weighted_bce', 'focal'],
                         help='Loss type: bce = BCEWithLogits, '
                              'weighted_bce = BCEWithLogits(pos_weight), '
@@ -236,10 +236,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--pos_weight', type=float, default=3.0,
                         help='Positive-class weight for weighted_bce '
                              '(effective only when --loss_type=weighted_bce)')
-    parser.add_argument('--focal_alpha', type=float, default=0.1,
+    parser.add_argument('--focal_alpha', type=float, default=0.25,
                         help='Focal Loss positive-class weight alpha '
                              '(effective only when --loss_type=focal)')
-    parser.add_argument('--focal_gamma', type=float, default=2.0,
+    parser.add_argument('--focal_gamma', type=float, default=1.0,
                         help='Focal Loss focusing parameter gamma '
                              '(effective only when --loss_type=focal)')
 
