@@ -52,6 +52,7 @@ MODEL_CONFIG_KEYS = [
     'use_rope',
     'rope_base',
     'emb_skip_threshold',
+    'hash_bucket_size',
     'seq_id_threshold',
     'ns_tokenizer_type',
     'user_ns_tokens',
@@ -272,10 +273,14 @@ def parse_args() -> argparse.Namespace:
     # Embedding construction control.
     parser.add_argument('--emb_skip_threshold', type=int, default=0,
                         help='At model construction time, features whose vocab_size '
-                             'exceeds this value get no Embedding and are represented '
-                             'by a zero vector at forward time (0 = no skipping; '
-                             'all features get an Embedding). Useful for saving GPU '
-                             'memory on ultra-high-cardinality features.')
+                             'exceeds this value skip their full Embedding table '
+                             '(0 = no skipping; all features get an Embedding). '
+                             'Skipped high-cardinality features use hash fallback '
+                             'when --hash_bucket_size > 0, otherwise zero vectors.')
+    parser.add_argument('--hash_bucket_size', type=int, default=100000,
+                        help='Bucket count for hash embeddings used only when '
+                             '--emb_skip_threshold skips a high-cardinality feature '
+                             '(0 disables hash fallback).')
     parser.add_argument('--seq_id_threshold', type=int, default=10000,
                         help='Within the sequence tokenizer, features with vocab_size '
                              'exceeding this value are treated as id features and receive '
@@ -443,6 +448,7 @@ def main() -> None:
         "use_rope": args.use_rope,
         "rope_base": args.rope_base,
         "emb_skip_threshold": args.emb_skip_threshold,
+        "hash_bucket_size": args.hash_bucket_size,
         "seq_id_threshold": args.seq_id_threshold,
         "ns_tokenizer_type": args.ns_tokenizer_type,
         "user_ns_tokens": args.user_ns_tokens,

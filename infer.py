@@ -78,6 +78,7 @@ _FALLBACK_MODEL_CFG = {
     'use_rope': False,
     'rope_base': 10000.0,
     'emb_skip_threshold': 1000000,
+    'hash_bucket_size': 100000,
     'seq_id_threshold': 10000,
     'ns_tokenizer_type': 'rankmixer',
     'user_ns_tokens': 5,
