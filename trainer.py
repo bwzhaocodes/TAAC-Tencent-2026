@@ -432,6 +432,25 @@ class PCVRHyFormerRankingTrainer:
         finally:
             self.ema.restore()
 
+    def _log_raw_validation_metrics(
+        self,
+        total_step: int,
+        epoch: int,
+        prefix: str,
+    ) -> None:
+        """Log non-EMA validation metrics for TensorBoard diagnostics only."""
+        if self.ema is None:
+            return
+        raw_auc, raw_logloss = self.evaluate(epoch=epoch)
+        logging.info(
+            f"{prefix} Raw Validation (non-EMA) | "
+            f"AUC: {raw_auc}, LogLoss: {raw_logloss}"
+        )
+        if self.writer:
+            self.writer.add_scalar('AUC/valid_raw', raw_auc, total_step)
+            self.writer.add_scalar(
+                'LogLoss/valid_raw', raw_logloss, total_step)
+
     def train(self) -> None:
         """Main training loop: iterates over epochs, performs step-level and
         epoch-level validation, triggers EarlyStopping and the periodic sparse
@@ -470,6 +489,9 @@ class PCVRHyFormerRankingTrainer:
 
                         self._handle_validation_result(total_step, val_auc, val_logloss)
 
+                    self._log_raw_validation_metrics(
+                        total_step, epoch, prefix=f"Step {total_step}")
+
                     self.model.train()
                     torch.cuda.empty_cache()
 
@@ -491,6 +513,9 @@ class PCVRHyFormerRankingTrainer:
                 self._handle_validation_result(total_step, val_auc, val_logloss)
                 self._save_step_checkpoint(
                     total_step, is_best=False, epoch=epoch)
+
+            self._log_raw_validation_metrics(
+                total_step, epoch, prefix=f"Epoch {epoch}")
 
             self.model.train()
             torch.cuda.empty_cache()
