@@ -135,38 +135,68 @@ class Qwen3GatedMLP(nn.Module):
 
 
 class SimpleDenseNorm(nn.Module):
-    """Smooth clip + learnable affine for selected dense numeric slices."""
+    """Per-slice transforms for selected user dense numeric fields."""
 
     def __init__(
         self,
         dim: int,
         offsets: List[int],
         lengths: List[int],
+        sign_log_offsets: Optional[List[int]] = None,
+        sign_log_lengths: Optional[List[int]] = None,
     ) -> None:
         super().__init__()
         if len(offsets) != len(lengths):
             raise ValueError("SimpleDenseNorm offsets and lengths must match")
+        sign_log_offsets = sign_log_offsets or []
+        sign_log_lengths = sign_log_lengths or []
+        if len(sign_log_offsets) != len(sign_log_lengths):
+            raise ValueError(
+                "SimpleDenseNorm sign-log offsets and lengths must match")
         self.offsets = [int(x) for x in offsets]
         self.lengths = [int(x) for x in lengths]
+        self.sign_log_offsets = [int(x) for x in sign_log_offsets]
+        self.sign_log_lengths = [int(x) for x in sign_log_lengths]
+        segments = [
+            (offset, length, "smooth")
+            for offset, length in zip(self.offsets, self.lengths)
+        ] + [
+            (offset, length, "sign_log")
+            for offset, length in zip(
+                self.sign_log_offsets, self.sign_log_lengths)
+        ]
+        cursor = 0
+        self.segments = []
+        for offset, length, kind in sorted(segments, key=lambda x: x[0]):
+            if offset < cursor:
+                raise ValueError("SimpleDenseNorm slices must not overlap")
+            if offset < 0 or length <= 0 or offset + length > dim:
+                raise ValueError("SimpleDenseNorm slice is out of bounds")
+            self.segments.append((offset, length, kind))
+            cursor = offset + length
         self.scale = nn.Parameter(torch.ones(1, dim))
         self.bias = nn.Parameter(torch.zeros(1, dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if not self.offsets:
+        if not self.segments:
             return x
         scale = self.scale.to(device=x.device, dtype=x.dtype)
         bias = self.bias.to(device=x.device, dtype=x.dtype)
         parts = []
         cursor = 0
-        for offset, length in zip(self.offsets, self.lengths):
+        for offset, length, kind in self.segments:
             if offset > cursor:
                 parts.append(x[:, cursor:offset])
             seg = x[:, offset:offset + length]
-            seg = seg / torch.sqrt(1.0 + (seg / 3.0).pow(2))
-            parts.append(
-                scale[:, offset:offset + length] * seg
-                + bias[:, offset:offset + length]
-            )
+            if kind == "sign_log":
+                seg = torch.sign(seg) * torch.log1p(seg.abs())
+            else:
+                seg = seg / torch.sqrt(1.0 + (seg / 3.0).pow(2))
+                seg = (
+                    scale[:, offset:offset + length] * seg
+                    + bias[:, offset:offset + length]
+                )
+            parts.append(seg)
             cursor = offset + length
         if cursor < x.shape[1]:
             parts.append(x[:, cursor:])
@@ -1469,9 +1499,12 @@ class PCVRHyFormer(nn.Module):
         user_ns_tokens: int = 0,
         item_ns_tokens: int = 0,
         use_simple_dense_norm: bool = False,
+        use_dense_sign_log: bool = False,
         use_din_sequence_extractor: bool = False,
         simple_dense_norm_offsets: Optional[List[int]] = None,
         simple_dense_norm_lengths: Optional[List[int]] = None,
+        dense_sign_log_offsets: Optional[List[int]] = None,
+        dense_sign_log_lengths: Optional[List[int]] = None,
     ) -> None:
         super().__init__()
 
@@ -1551,13 +1584,31 @@ class PCVRHyFormer(nn.Module):
         # User dense feature projection (if available)
         self.has_user_dense = user_dense_dim > 0
         if self.has_user_dense:
+            simple_norm_offsets = (
+                simple_dense_norm_offsets or []
+                if use_simple_dense_norm else []
+            )
+            simple_norm_lengths = (
+                simple_dense_norm_lengths or []
+                if use_simple_dense_norm else []
+            )
+            sign_log_offsets = (
+                dense_sign_log_offsets or []
+                if use_dense_sign_log else []
+            )
+            sign_log_lengths = (
+                dense_sign_log_lengths or []
+                if use_dense_sign_log else []
+            )
             self.user_dense_norm = (
                 SimpleDenseNorm(
                     user_dense_dim,
-                    simple_dense_norm_offsets or [],
-                    simple_dense_norm_lengths or [],
+                    simple_norm_offsets,
+                    simple_norm_lengths,
+                    sign_log_offsets,
+                    sign_log_lengths,
                 )
-                if use_simple_dense_norm and simple_dense_norm_offsets
+                if simple_norm_offsets or sign_log_offsets
                 else nn.Identity()
             )
             self.user_dense_proj = nn.Sequential(

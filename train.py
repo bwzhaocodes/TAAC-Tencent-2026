@@ -32,6 +32,7 @@ from model import PCVRHyFormer
 from trainer import PCVRHyFormerRankingTrainer
 
 SIMPLE_DENSE_NORM_FIDS = [62, 63, 64, 65, 66]
+DENSE_SIGN_LOG_FIDS = [89, 90, 91]
 MODEL_CONFIG_KEYS = [
     'd_model',
     'emb_dim',
@@ -58,6 +59,7 @@ MODEL_CONFIG_KEYS = [
     'user_ns_tokens',
     'item_ns_tokens',
     'use_simple_dense_norm',
+    'use_dense_sign_log',
     'use_din_sequence_extractor',
 ]
 
@@ -90,6 +92,20 @@ def build_simple_dense_norm_slices(
     return offsets, lengths
 
 
+def build_dense_sign_log_slices(
+    schema: FeatureSchema,
+) -> Tuple[List[int], List[int]]:
+    """Return flattened user_dense offsets for sign-log 89-91 fields."""
+    offsets: List[int] = []
+    lengths: List[int] = []
+    for fid in DENSE_SIGN_LOG_FIDS:
+        if fid in schema.feature_ids:
+            offset, length = schema.get_offset_length(fid)
+            offsets.append(int(offset))
+            lengths.append(int(length))
+    return offsets, lengths
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="PCVRHyFormer Training")
 
@@ -108,10 +124,10 @@ def parse_args() -> argparse.Namespace:
                         help='Batch size for both training and validation')
     parser.add_argument('--lr', type=float, default=1e-4,
                         help='Learning rate for dense parameters (AdamW)')
-    parser.add_argument('--num_epochs', type=int, default=7,
+    parser.add_argument('--num_epochs', type=int, default=999,
                         help='Maximum number of training epochs '
                              '(typically terminated earlier by early stopping)')
-    parser.add_argument('--patience', type=int, default=5,
+    parser.add_argument('--patience', type=int, default=3,
                         help='Early-stopping patience '
                              '(number of validations without improvement)')
     parser.add_argument('--seed', type=int, default=42,
@@ -153,6 +169,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--no_simple_dense_norm',
                         dest='use_simple_dense_norm', action='store_false',
                         help='Disable simple user dense normalization')
+    parser.add_argument('--use_dense_sign_log',
+                        action='store_true', default=True,
+                        help='Apply sign(x)*log1p(abs(x)) to flattened '
+                             'user_dense_feats_89-91 (default on)')
+    parser.add_argument('--no_dense_sign_log',
+                        dest='use_dense_sign_log', action='store_false',
+                        help='Disable sign-log transform for user_dense_feats_89-91')
 
     # Model hyperparameters.
     parser.add_argument('--d_model', type=int, default=64,
@@ -409,12 +432,23 @@ def main() -> None:
         build_simple_dense_norm_slices(pcvr_dataset.user_dense_schema)
         if args.use_simple_dense_norm else ([], [])
     )
+    dense_sign_log_offsets, dense_sign_log_lengths = (
+        build_dense_sign_log_slices(pcvr_dataset.user_dense_schema)
+        if args.use_dense_sign_log else ([], [])
+    )
     if args.use_simple_dense_norm:
         logging.info(
             "SimpleDenseNorm target fids=%s offsets=%s lengths=%s",
             SIMPLE_DENSE_NORM_FIDS,
             simple_dense_norm_offsets,
             simple_dense_norm_lengths,
+        )
+    if args.use_dense_sign_log:
+        logging.info(
+            "DenseSignLog target fids=%s offsets=%s lengths=%s",
+            DENSE_SIGN_LOG_FIDS,
+            dense_sign_log_offsets,
+            dense_sign_log_lengths,
         )
 
     model_args = {
@@ -454,9 +488,12 @@ def main() -> None:
         "user_ns_tokens": args.user_ns_tokens,
         "item_ns_tokens": args.item_ns_tokens,
         "use_simple_dense_norm": args.use_simple_dense_norm,
+        "use_dense_sign_log": args.use_dense_sign_log,
         "use_din_sequence_extractor": args.use_din_sequence_extractor,
         "simple_dense_norm_offsets": simple_dense_norm_offsets,
         "simple_dense_norm_lengths": simple_dense_norm_lengths,
+        "dense_sign_log_offsets": dense_sign_log_offsets,
+        "dense_sign_log_lengths": dense_sign_log_lengths,
     }
 
     model = PCVRHyFormer(**model_args).to(args.device)

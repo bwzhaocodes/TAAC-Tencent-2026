@@ -84,6 +84,7 @@ _FALLBACK_MODEL_CFG = {
     'user_ns_tokens': 5,
     'item_ns_tokens': 2,
     'use_simple_dense_norm': True,
+    'use_dense_sign_log': False,
     'use_din_sequence_extractor': False,
 }
 
@@ -107,6 +108,7 @@ _FALLBACK_NUM_WORKERS = 16
 _MODEL_CFG_KEYS = list(_FALLBACK_MODEL_CFG.keys())
 
 SIMPLE_DENSE_NORM_FIDS = [62, 63, 64, 65, 66]
+DENSE_SIGN_LOG_FIDS = [89, 90, 91]
 
 
 def build_feature_specs(
@@ -130,6 +132,20 @@ def build_simple_dense_norm_slices(
     offsets: List[int] = []
     lengths: List[int] = []
     for fid in SIMPLE_DENSE_NORM_FIDS:
+        if fid in schema.feature_ids:
+            offset, length = schema.get_offset_length(fid)
+            offsets.append(int(offset))
+            lengths.append(int(length))
+    return offsets, lengths
+
+
+def build_dense_sign_log_slices(
+    schema: FeatureSchema,
+) -> Tuple[List[int], List[int]]:
+    """Return flattened user_dense offsets for sign-log 89-91 fields."""
+    offsets: List[int] = []
+    lengths: List[int] = []
+    for fid in DENSE_SIGN_LOG_FIDS:
         if fid in schema.feature_ids:
             offset, length = schema.get_offset_length(fid)
             offsets.append(int(offset))
@@ -332,12 +348,23 @@ def build_model(
         build_simple_dense_norm_slices(dataset.user_dense_schema)
         if model_cfg.get('use_simple_dense_norm', False) else ([], [])
     )
+    dense_sign_log_offsets, dense_sign_log_lengths = (
+        build_dense_sign_log_slices(dataset.user_dense_schema)
+        if model_cfg.get('use_dense_sign_log', False) else ([], [])
+    )
     if model_cfg.get('use_simple_dense_norm', False):
         logging.info(
             "SimpleDenseNorm target fids=%s offsets=%s lengths=%s",
             SIMPLE_DENSE_NORM_FIDS,
             simple_dense_norm_offsets,
             simple_dense_norm_lengths,
+        )
+    if model_cfg.get('use_dense_sign_log', False):
+        logging.info(
+            "DenseSignLog target fids=%s offsets=%s lengths=%s",
+            DENSE_SIGN_LOG_FIDS,
+            dense_sign_log_offsets,
+            dense_sign_log_lengths,
         )
 
     logging.info(f"Building PCVRHyFormer with cfg: {model_cfg}")
@@ -352,6 +379,8 @@ def build_model(
         **model_cfg,
         simple_dense_norm_offsets=simple_dense_norm_offsets,
         simple_dense_norm_lengths=simple_dense_norm_lengths,
+        dense_sign_log_offsets=dense_sign_log_offsets,
+        dense_sign_log_lengths=dense_sign_log_lengths,
     ).to(device)
 
     return model
