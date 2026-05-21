@@ -1624,6 +1624,16 @@ class PCVRHyFormer(nn.Module):
                 nn.LayerNorm(d_model),
             )
 
+        if self.use_din_sequence_extractor:
+            self.item_target_mlp = nn.Sequential(
+                nn.Linear(2 * d_model, d_model),
+                nn.LayerNorm(d_model),
+                nn.SiLU(),
+                nn.Dropout(dropout_rate),
+                nn.Linear(d_model, d_model),
+                nn.LayerNorm(d_model),
+            )
+
         # Total NS token count
         self.num_ns = (num_user_ns + (1 if self.has_user_dense else 0)
                        + num_item_ns + (1 if self.has_item_dense else 0))
@@ -2084,6 +2094,12 @@ class PCVRHyFormer(nn.Module):
         mask = torch.cat([mask, old_summary_mask], dim=1)
         return tokens, mask
 
+    def _make_item_target(self, item_tokens: torch.Tensor) -> torch.Tensor:
+        """Pool item tokens with mean/max and project to d_model."""
+        item_mean = item_tokens.mean(dim=1)
+        item_max = item_tokens.max(dim=1).values
+        return self.item_target_mlp(torch.cat([item_mean, item_max], dim=-1))
+
     def _make_padding_mask(
         self, seq_len: torch.Tensor, max_len: int
     ) -> torch.Tensor:
@@ -2215,6 +2231,7 @@ class PCVRHyFormer(nn.Module):
         # 1. NS tokens: grouped projection
         user_ns = self.user_ns_tokenizer(inputs.user_int_feats)   # (B, num_user_groups, D)
         item_ns = self.item_ns_tokenizer(inputs.item_int_feats)   # (B, num_item_groups, D)
+        item_tokens = [item_ns]
 
         ns_parts = [user_ns]
         if self.has_user_dense:
@@ -2226,6 +2243,7 @@ class PCVRHyFormer(nn.Module):
         ns_parts.append(item_ns)
         if self.has_item_dense:
             item_dense_tok = F.silu(self.item_dense_proj(inputs.item_dense_feats)).unsqueeze(1)  # (B, 1, D)
+            item_tokens.append(item_dense_tok)
             ns_parts.append(item_dense_tok)
 
         ns_tokens = torch.cat(ns_parts, dim=1)  # (B, num_ns, D)
@@ -2249,7 +2267,7 @@ class PCVRHyFormer(nn.Module):
             seq_masks_list.append(mask)
 
         if self.use_din_sequence_extractor:
-            item_target = item_ns.mean(dim=1)
+            item_target = self._make_item_target(torch.cat(item_tokens, dim=1))
             output = self._run_din_sequence_extractor(
                 item_target, ns_tokens, seq_tokens_list, seq_masks_list,
                 apply_dropout=self.training,
@@ -2274,6 +2292,7 @@ class PCVRHyFormer(nn.Module):
         # Reuses forward logic but without dropout
         user_ns = self.user_ns_tokenizer(inputs.user_int_feats)
         item_ns = self.item_ns_tokenizer(inputs.item_int_feats)
+        item_tokens = [item_ns]
 
         ns_parts = [user_ns]
         if self.has_user_dense:
@@ -2285,6 +2304,7 @@ class PCVRHyFormer(nn.Module):
         ns_parts.append(item_ns)
         if self.has_item_dense:
             item_dense_tok = F.silu(self.item_dense_proj(inputs.item_dense_feats)).unsqueeze(1)
+            item_tokens.append(item_dense_tok)
             ns_parts.append(item_dense_tok)
 
         ns_tokens = torch.cat(ns_parts, dim=1)
@@ -2307,7 +2327,7 @@ class PCVRHyFormer(nn.Module):
             seq_masks_list.append(mask)
 
         if self.use_din_sequence_extractor:
-            item_target = item_ns.mean(dim=1)
+            item_target = self._make_item_target(torch.cat(item_tokens, dim=1))
             output = self._run_din_sequence_extractor(
                 item_target, ns_tokens, seq_tokens_list, seq_masks_list,
                 apply_dropout=False,
