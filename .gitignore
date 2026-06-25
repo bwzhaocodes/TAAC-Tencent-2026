@@ -1,17 +1,61 @@
 .DS_Store
 __pycache__/
 *.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.vscode/
+.idea/
 
+# Local data. Competition data should never be committed.
+data/
+data_demo/
+data_demo*/
+*_demo/
+*_sample*/
+train_data/
+test_data/
+eval_data/
+Tenrec_dataset/
+
+# Checkpoints, logs, TensorBoard, and platform outputs.
 checkpoints/
 ckpt/
+checkpoint/
+model_output/
 outputs/
+output/
 logs/
 runs/
+tensorboard/
+events.out.tfevents*
+*.log
+*.out
+
+# Model artifacts.
 *.pt
 *.pth
 *.ckpt
+*.npz
+*.npy
+*.pkl
+*.pickle
 
+# Raw / generated data files.
 *.parquet
 *.csv
 *.jsonl
-*.pkl
+*.tsv
+
+# Prediction artifacts.
+predictions.json
+submission*.json
+submission*.csv
+
+# Local environment.
+.env
+.env.*
+venv/
+.venv/
+env/
